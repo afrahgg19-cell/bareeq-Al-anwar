@@ -2,7 +2,8 @@ import json
 import os
 import html as _html
 from io import BytesIO
-from datetime import datetime, timedelta, timezone
+import calendar
+from datetime import date, datetime, timedelta, timezone
 
 import pandas as pd
 import streamlit as st
@@ -28,6 +29,14 @@ ITEMS = [
     "راوتر كبير",
     "خطوط مميزة",
 ]
+
+DEFAULT_STOCK = ["بلانك", "خط انترنيت", "خط ريد", "خط نت 40", "خط يووز", "راوتر", "ماي فاي"]
+DEFAULT_OPEN = {"بلانك": 350, "خط انترنيت": 406, "خط ريد": 4818, "خط نت 40": 85,
+                "خط يووز": 538, "راوتر": 14, "ماي فاي": 0}
+DEFAULT_MAP = {"ريد": "خط ريد", "يوز": "خط يووز", "راوتر صغير": "راوتر", "راوتر كبير": "راوتر"}
+DAYS_AR = ["الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد"]
+MONTHS_AR = ["كانون الثاني", "شباط", "آذار", "نيسان", "أيار", "حزيران", "تموز", "آب",
+             "أيلول", "تشرين الأول", "تشرين الثاني", "كانون الأول"]
 IRAQ = timezone(timedelta(hours=3))
 try:
     BASE = os.path.dirname(os.path.abspath(__file__))
@@ -46,6 +55,12 @@ def load_store():
     d.setdefault("last_no", 0)
     d.setdefault("receipts", [])
     d.setdefault("agents", [])
+    d.setdefault("stock_items", list(DEFAULT_STOCK))
+    d.setdefault("item_map", dict(DEFAULT_MAP))
+    d.setdefault("base_date", "2026-11-01")
+    d.setdefault("base_qty", dict(DEFAULT_OPEN))
+    d.setdefault("movements", [])
+    d.setdefault("next_mov", 1)
     return d
 
 
@@ -235,6 +250,72 @@ button{background:var(--navy);color:var(--gold2);border:0;border-radius:8px;padd
         "{debt}", n0(total_debt)).replace("{btn}", btn).replace("{script}", script)
 
 
+
+# =====================  حسابات المخزن  =====================
+def stock_report(store, start, end):
+    # start / end: تواريخ نصية YYYY-MM-DD (شاملة). يرجع صفوف الجرد + الأصناف غير المربوطة
+    items = store["stock_items"]
+    base_date = store["base_date"]
+    opening = {i: float(store["base_qty"].get(i, 0)) for i in items}
+    got = {i: 0.0 for i in items}
+    ret = {i: 0.0 for i in items}
+    out = {i: 0.0 for i in items}
+    unmapped = {}
+    for m in store["movements"]:
+        it = m["item"]
+        d = m["date"]
+        if it not in opening or d < base_date or d > end:
+            continue
+        if d < start:
+            opening[it] += m["qty"]
+        elif m["kind"] == "in":
+            got[it] += m["qty"]
+        else:
+            ret[it] += m["qty"]
+    for r in store["receipts"]:
+        d = r["date"]
+        if r.get("cancelled") or d < base_date or d > end:
+            continue
+        for row in r["rows"]:
+            tgt = store["item_map"].get(row["item"], "")
+            if tgt not in opening:
+                unmapped[row["item"]] = unmapped.get(row["item"], 0) + row["qty"]
+            elif d < start:
+                opening[tgt] -= row["qty"]
+            else:
+                out[tgt] += row["qty"]
+    rows = []
+    for i in items:
+        rem = opening[i] + got[i] + ret[i] - out[i]
+        rows.append([i, got[i], opening[i], out[i], ret[i], rem])
+    return rows, unmapped
+
+
+def stock_table_html(head1, head2, rows):
+    def td(v, bg, blank_zero=False):
+        if isinstance(v, float):
+            txt = "" if (blank_zero and v == 0) else "{:,.0f}".format(v)
+        else:
+            txt = _html.escape(str(v))
+        return ("<td style='background:" + bg + ";color:#000;border:1px solid #888;padding:10px'>" + txt + "</td>")
+
+    h = ("<div dir='rtl' style='overflow-x:auto'><table style='border-collapse:collapse;width:100%;"
+         "text-align:center;font-size:18px;font-weight:700'>")
+    h += "<tr><td colspan='6' style='background:#fff;color:#000;border:1px solid #888;padding:12px;font-size:22px'>" + head1 + "</td></tr>"
+    h += "<tr><td colspan='6' style='background:#278b96;color:#000;border:1px solid #888;padding:10px'>" + head2 + "</td></tr>"
+    h += "<tr><td colspan='6' style='background:#c4b27c;color:#000;border:1px solid #888;padding:10px'>جرد مخزن البريق</td></tr>"
+    heads = [("الصنف", "#9a8a56"), ("استلام", "#d0d0d0"), ("المخزن", "#d0d0d0"),
+             ("التجهيز", "#9a8a56"), ("المسترجع", "#d0d0d0"), ("المتبقي", "#d0d0d0")]
+    h += "<tr>" + "".join(
+        "<td style='background:" + bg + ";color:#000;border:1px solid #888;padding:10px'>" + t + "</td>"
+        for t, bg in heads) + "</tr>"
+    for r in rows:
+        h += "<tr>" + td(r[0], "#e6e6e6") + td(r[1], "#e6d9b6", True) + td(r[2], "#e6d9b6") \
+             + td(r[3], "#e6d9b6", True) + td(r[4], "#e6d9b6", True) + td(r[5], "#e6e6e6") + "</tr>"
+    h += "</table></div>"
+    return h
+
+
 # =====================  الواجهة  =====================
 store = load_store()
 
@@ -381,7 +462,171 @@ with tab_dispatch:
 
 # ---------------- تبويب المخزن ----------------
 with tab_store:
-    st.info("قيد البناء: إدخال الخطوط، الجرد، الايف ستوك.")
+    st.subheader("جرد مخزن البريق")
+    stock_items = store["stock_items"]
+    today_d = now_iraq().date()
+
+    # ---- اختيار الفترة ----
+    mode = st.radio("نوع الجرد", ["يومي", "شهري"], horizontal=True, key="st_mode")
+    if mode == "يومي":
+        p_day = st.date_input("التاريخ", value=today_d, key="st_day")
+        start_d = end_d = p_day
+        head1 = str(p_day.day) + "/" + str(p_day.month) + "/" + str(p_day.year)
+        head2 = DAYS_AR[p_day.weekday()]
+    else:
+        mc1, mc2 = st.columns(2)
+        with mc1:
+            p_year = st.number_input("السنة", min_value=2024, max_value=2100, value=today_d.year, step=1, key="st_year")
+        with mc2:
+            p_month = st.selectbox("الشهر", list(range(1, 13)), index=today_d.month - 1,
+                                   format_func=lambda m_: MONTHS_AR[m_ - 1], key="st_month")
+        start_d = date(int(p_year), int(p_month), 1)
+        end_d = date(int(p_year), int(p_month), calendar.monthrange(int(p_year), int(p_month))[1])
+        head1 = "شهر " + MONTHS_AR[int(p_month) - 1] + " " + str(int(p_year))
+        head2 = "من " + str(start_d.day) + "/" + str(start_d.month) + " إلى " + str(end_d.day) + "/" + str(end_d.month)
+
+    report, unmapped = stock_report(store, str(start_d), str(end_d))
+
+    if str(start_d) < store["base_date"]:
+        st.warning("الفترة قبل تاريخ الرصيد الافتتاحي (" + store["base_date"] + ")، الأرقام تبدأ من الرصيد الافتتاحي.")
+    if unmapped:
+        st.warning("أصناف مجهّزة بالوصولات وغير مربوطة بالمخزن (ما انخصمت): "
+                   + " ، ".join(k + " (" + n0(v) + ")" for k, v in unmapped.items())
+                   + " — اربطها من الإعدادات تحت.")
+
+    st.markdown(stock_table_html(head1, head2, report), unsafe_allow_html=True)
+
+    xdf = pd.DataFrame(report, columns=["الصنف", "استلام", "المخزن", "التجهيز", "المسترجع", "المتبقي"])
+    xbuf = BytesIO()
+    xdf.to_excel(xbuf, index=False)
+    st.download_button("⬇️ تحميل الجرد (إكسل)", data=xbuf.getvalue(),
+                       file_name="جرد_المخزن_" + str(end_d) + ".xlsx",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+    st.caption("المتبقي = المخزن (العابر من قبل) + الاستلام + المسترجع − التجهيز. التجهيز يجي تلقائياً من الوصولات المحفوظة.")
+
+    # ---- استلام أوردر ----
+    rv = str(st.session_state.get("rc_v", 0))
+    with st.expander("➕ استلام أوردر جديد"):
+        r1, r2 = st.columns(2)
+        with r1:
+            r_date = st.date_input("تاريخ الاستلام", value=today_d, key="rc_date" + rv)
+        with r2:
+            r_ref = st.text_input("رقم / ملاحظة الأوردر", key="rc_ref" + rv)
+        r_base = pd.DataFrame({"الصنف": [stock_items[0]], "الكمية": [0]})
+        r_ed = st.data_editor(
+            r_base, num_rows="dynamic", use_container_width=True, key="rc_ed" + rv,
+            column_config={
+                "الصنف": st.column_config.SelectboxColumn("الصنف", options=stock_items, required=True),
+                "الكمية": st.column_config.NumberColumn("الكمية", min_value=0, step=1, format="%d"),
+            },
+        )
+        if st.button("حفظ الاستلام", type="primary", key="rc_save"):
+            added = 0
+            for _, r in r_ed.iterrows():
+                if pd.notna(r["الصنف"]) and pd.notna(r["الكمية"]) and r["الكمية"] > 0 and r["الصنف"] in stock_items:
+                    store["movements"].append({
+                        "id": store["next_mov"], "date": str(r_date), "item": str(r["الصنف"]),
+                        "kind": "in", "qty": float(r["الكمية"]), "note": r_ref,
+                    })
+                    store["next_mov"] += 1
+                    added += 1
+            if added == 0:
+                st.error("اكتب كمية صنف واحد على الأقل.")
+            else:
+                save_store(store)
+                st.session_state["rc_v"] = int(rv) + 1
+                st.rerun()
+
+    # ---- مسترجع ----
+    tv = str(st.session_state.get("rt_v", 0))
+    with st.expander("↩️ تسجيل مسترجع"):
+        t1, t2, t3 = st.columns(3)
+        with t1:
+            t_date = st.date_input("التاريخ", value=today_d, key="rt_date" + tv)
+        with t2:
+            t_item = st.selectbox("الصنف", stock_items, key="rt_item" + tv)
+        with t3:
+            t_qty = st.number_input("الكمية", min_value=0, value=0, step=1, key="rt_qty" + tv)
+        t_note = st.text_input("المكتب / السبب", key="rt_note" + tv)
+        if st.button("حفظ المسترجع", type="primary", key="rt_save"):
+            if t_qty <= 0:
+                st.error("اكتب الكمية.")
+            else:
+                store["movements"].append({
+                    "id": store["next_mov"], "date": str(t_date), "item": t_item,
+                    "kind": "ret", "qty": float(t_qty), "note": t_note,
+                })
+                store["next_mov"] += 1
+                save_store(store)
+                st.session_state["rt_v"] = int(tv) + 1
+                st.rerun()
+
+    # ---- سجل الحركات ----
+    with st.expander("📋 سجل الحركات (الاستلام والمسترجع)"):
+        movs = store["movements"]
+        if not movs:
+            st.info("ما كو حركات بعد.")
+        else:
+            mdf = pd.DataFrame([{
+                "#": m_["id"], "التاريخ": m_["date"], "الصنف": m_["item"],
+                "النوع": "استلام" if m_["kind"] == "in" else "مسترجع",
+                "الكمية": int(m_["qty"]), "ملاحظة": m_.get("note", ""),
+            } for m_ in reversed(movs[-300:])])
+            st.dataframe(mdf, use_container_width=True, hide_index=True)
+            del_id = st.selectbox("حذف حركة (اختار الرقم #)", [m_["id"] for m_ in reversed(movs)], key="mv_del")
+            if st.button("🗑️ حذف الحركة", key="mv_del_btn"):
+                store["movements"] = [m_ for m_ in movs if m_["id"] != del_id]
+                save_store(store)
+                st.rerun()
+
+    # ---- الإعدادات ----
+    with st.expander("⚙️ الرصيد الافتتاحي والأصناف والربط"):
+        st.write("**الرصيد الافتتاحي** (المخزن العابر): الكميات الموجودة بأول يوم من تاريخ البداية.")
+        b_date = st.date_input("تاريخ البداية", value=date.fromisoformat(store["base_date"]), key="bs_date")
+        b_df = pd.DataFrame({
+            "الصنف": stock_items,
+            "الكمية": [int(store["base_qty"].get(i_, 0)) for i_ in stock_items],
+        })
+        b_ed = st.data_editor(b_df, use_container_width=True, hide_index=True, disabled=["الصنف"], key="bs_ed")
+        if st.button("حفظ الرصيد الافتتاحي", key="bs_save"):
+            store["base_date"] = str(b_date)
+            store["base_qty"] = {str(r["الصنف"]): float(r["الكمية"] or 0) for _, r in b_ed.iterrows()}
+            save_store(store)
+            st.success("انحفظ")
+            st.rerun()
+
+        st.write("**إضافة صنف جديد للمخزن**")
+        n1, n2 = st.columns([3, 1])
+        with n1:
+            new_item = st.text_input("اسم الصنف", key="new_item", label_visibility="collapsed", placeholder="اسم الصنف")
+        with n2:
+            if st.button("إضافة", key="new_item_btn"):
+                ni = new_item.strip()
+                if ni and ni not in stock_items:
+                    store["stock_items"].append(ni)
+                    save_store(store)
+                    st.rerun()
+
+        st.write("**ربط أصناف الوصل بأصناف المخزن** (حتى يتخصم التجهيز تلقائياً):")
+        NONE_LBL = "(غير مربوط)"
+        m_df = pd.DataFrame({
+            "صنف الوصل": ITEMS,
+            "صنف المخزن": [store["item_map"].get(i_, "") or NONE_LBL for i_ in ITEMS],
+        })
+        m_ed = st.data_editor(
+            m_df, use_container_width=True, hide_index=True, disabled=["صنف الوصل"], key="map_ed",
+            column_config={"صنف المخزن": st.column_config.SelectboxColumn(
+                "صنف المخزن", options=[NONE_LBL] + stock_items, required=True)},
+        )
+        if st.button("حفظ الربط", key="map_save"):
+            store["item_map"] = {
+                str(r["صنف الوصل"]): ("" if r["صنف المخزن"] == NONE_LBL else str(r["صنف المخزن"]))
+                for _, r in m_ed.iterrows()
+            }
+            save_store(store)
+            st.success("انحفظ")
+            st.rerun()
 
 # ---------------- تبويب الوصولات ----------------
 with tab_receipts:
