@@ -1,49 +1,942 @@
--- شغّل هذا الملف مرة وحدة: Supabase -> SQL Editor -> New query -> الصق -> Run
+import calendar
+import json
+import os
+import html as _html
+from io import BytesIO
+from datetime import date, datetime, timedelta, timezone
 
-create table if not exists agents (
-  number text primary key,
-  name   text not null,
-  rep    text default ''
-);
+import pandas as pd
+import requests
+import streamlit as st
+import streamlit.components.v1 as components
 
-create table if not exists receipts (
-  no         bigint generated always as identity primary key,   -- رقم الوصل: 1، 2، 3 ... تلقائي
-  date       date not null,
-  time       text,
-  due        date,
-  name       text,
-  number     text,
-  rep        text,
-  items      jsonb not null default '[]'::jsonb,
-  prev_debt  numeric default 0,
-  discount   numeric default 0,
-  paid       numeric default 0,
-  total      numeric default 0,
-  cancelled  boolean default false,
-  line_tax   numeric default 0,
-  created_at timestamptz default now()
-);
-alter table receipts add column if not exists line_tax numeric default 0;
-create index if not exists receipts_date_idx on receipts(date);
+st.set_page_config(page_title="بريق الأنوار", layout="wide")
 
-create table if not exists stock_movements (
-  id         bigint generated always as identity primary key,
-  date       date not null,
-  item       text not null,
-  kind       text not null check (kind in ('in', 'ret')),       -- in = استلام ، ret = مسترجع
-  qty        numeric not null check (qty > 0),
-  note       text default '',
-  created_at timestamptz default now()
-);
-create index if not exists stock_movements_date_idx on stock_movements(date);
+# ---- قفل الدخول (ملف app_lock.py) ----
+try:
+    from app_lock import require_login
+    require_login()
+except ImportError:
+    pass
 
-create table if not exists settings (
-  key   text primary key,
-  value jsonb not null
-);
+# =====================  الإعدادات  =====================
+# أصناف الوصل (التجهيز)
+ITEMS = ["ريد", "يوز", "نت فارغ", "نت شهري", "بلانك", "مميز",
+         "راوتر صغير", "راوتر كبير", "خطوط مميزة"]
+# أصناف جرد المخزن
+STOCK_ITEMS = ["بلانك", "خط انترنيت", "خط ريد", "خط نت 40", "خط يووز", "راوتر", "ماي فاي"]
+# كل صنف بالوصل ينخصم من أي صنف بالمخزن (مميز وخطوط مميزة مو بالجرد)
+ITEM_TO_STOCK = {
+    "ريد": "خط ريد",
+    "يوز": "خط يووز",
+    "نت فارغ": "خط انترنيت",
+    "نت شهري": "خط نت 40",
+    "بلانك": "بلانك",
+    "راوتر كبير": "راوتر",
+    "راوتر صغير": "ماي فاي",
+}
+OPENING_DEFAULT = {"بلانك": 350, "خط انترنيت": 406, "خط ريد": 4818, "خط نت 40": 85,
+                   "خط يووز": 538, "راوتر": 14, "ماي فاي": 0}
+DAYS_AR = ["الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد"]
+MONTHS_AR = ["كانون الثاني", "شباط", "آذار", "نيسان", "أيار", "حزيران", "تموز", "آب",
+             "أيلول", "تشرين الأول", "تشرين الثاني", "كانون الأول"]
+IRAQ = timezone(timedelta(hours=3))
+KIND_LBL = {"in": "استلام", "ret": "مسترجع"}
+KIND_REV = {v: k for k, v in KIND_LBL.items()}
+try:
+    BASE = os.path.dirname(os.path.abspath(__file__))
+except NameError:
+    BASE = "."
+LOCAL_FILE = os.path.join(BASE, "store.json")   # تخزين مؤقت يستخدم فقط إذا Supabase مو مربوط
 
--- حماية: الجداول مقفولة عن الإنترنت، التطبيق يدخل بمفتاح service_role من الـ Secrets بس
-alter table agents          enable row level security;
-alter table receipts        enable row level security;
-alter table stock_movements enable row level security;
-alter table settings        enable row level security;
+
+def _secret(name):
+    try:
+        if name in st.secrets:
+            return str(st.secrets[name]).strip()
+    except Exception:
+        pass
+    return os.environ.get(name, "").strip()
+
+
+SB_URL = _secret("SUPABASE_URL")
+SB_KEY = _secret("SUPABASE_KEY")
+USE_DB = bool(SB_URL and SB_KEY)
+
+
+def now_iraq():
+    return datetime.now(IRAQ)
+
+
+def fmt_time(dt):
+    h = dt.hour
+    suffix = "ص" if h < 12 else "م"
+    h12 = h % 12 or 12
+    return "{:02d}:{:02d} {}".format(h12, dt.minute, suffix)
+
+
+def n0(v):
+    return "{:,.0f}".format(v)
+
+
+def num_or_none(v):
+    try:
+        f = float(v)
+        return None if f != f else f
+    except Exception:
+        return None
+
+
+def to_int(v):
+    try:
+        f = float(v)
+        return 0 if f != f else int(f)
+    except Exception:
+        return 0
+
+
+# =====================  طبقة البيانات (Supabase أو ملف محلي)  =====================
+class SB:
+    def __init__(self, url, key):
+        self.base = url.rstrip("/") + "/rest/v1"
+        self.h = {"apikey": key, "Content-Type": "application/json"}
+        if not key.startswith("sb_"):          # المفاتيح القديمة (JWT) تحتاج Bearer، الجديدة (sb_secret_...) لا
+            self.h["Authorization"] = "Bearer " + key
+
+    @staticmethod
+    def _check(r):
+        if not r.ok:
+            raise RuntimeError("Supabase " + str(r.status_code) + ": " + r.text[:300])
+        return r
+
+    def get_all(self, table, params=None):
+        out, step, off = [], 1000, 0
+        while True:
+            h = dict(self.h)
+            h["Range-Unit"] = "items"
+            h["Range"] = str(off) + "-" + str(off + step - 1)
+            r = self._check(requests.get(self.base + "/" + table, headers=h, params=params or {}, timeout=30))
+            chunk = r.json()
+            out += chunk
+            if len(chunk) < step:
+                return out
+            off += step
+
+    def insert(self, table, data, upsert_on=None):
+        h = dict(self.h)
+        h["Prefer"] = "return=representation" + (",resolution=merge-duplicates" if upsert_on else "")
+        params = {"on_conflict": upsert_on} if upsert_on else {}
+        r = self._check(requests.post(self.base + "/" + table, headers=h, params=params, json=data, timeout=60))
+        return r.json()
+
+    def update(self, table, col, val, data):
+        r = self._check(requests.patch(self.base + "/" + table, headers=self.h,
+                                       params={col: "eq." + str(val)}, json=data, timeout=30))
+        return r
+
+    def delete(self, table, col, op, val):
+        return self._check(requests.delete(self.base + "/" + table, headers=self.h,
+                                           params={col: op + "." + str(val)}, timeout=30))
+
+
+def _sb():
+    return SB(SB_URL, SB_KEY)
+
+
+def _local_load():
+    try:
+        with open(LOCAL_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:
+        d = {}
+    d.setdefault("agents", [])
+    d.setdefault("settings", {})
+    d.setdefault("receipts", [])
+    d.setdefault("movements", [])
+    d.setdefault("last_no", 0)
+    d.setdefault("next_mov", 1)
+    return d
+
+
+def _local_save(d):
+    with open(LOCAL_FILE, "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False)
+
+
+# ---- الوكلاء ----
+@st.cache_data(ttl=30, show_spinner=False)
+def load_agents():
+    if USE_DB:
+        return _sb().get_all("agents", {"select": "name,number,rep", "order": "name.asc"})
+    return _local_load()["agents"]
+
+
+def save_agents(agents):
+    if USE_DB:
+        db = _sb()
+        db.delete("agents", "number", "not.is", "null")
+        for i in range(0, len(agents), 500):
+            db.insert("agents", agents[i:i + 500], upsert_on="number")
+    else:
+        d = _local_load()
+        d["agents"] = agents
+        _local_save(d)
+    load_agents.clear()
+
+
+# ---- الإعدادات (الرصيد الافتتاحي) ----
+@st.cache_data(ttl=30, show_spinner=False)
+def load_settings():
+    s = {"base_date": "2026-11-01", "base_qty": dict(OPENING_DEFAULT)}
+    if USE_DB:
+        for r in _sb().get_all("settings", {"select": "key,value"}):
+            s[r["key"]] = r["value"]
+    else:
+        s.update(_local_load()["settings"])
+    return s
+
+
+def save_setting(key, value):
+    if USE_DB:
+        _sb().insert("settings", {"key": key, "value": value}, upsert_on="key")
+    else:
+        d = _local_load()
+        d["settings"][key] = value
+        _local_save(d)
+    load_settings.clear()
+
+
+# ---- الوصولات ----
+@st.cache_data(ttl=30, show_spinner=False)
+def load_receipts():
+    if USE_DB:
+        out = []
+        for r in _sb().get_all("receipts", {"select": "*", "order": "no.asc"}):
+            out.append({
+                "no": r["no"], "date": r["date"], "time": r.get("time") or "",
+                "due": r.get("due") or r["date"], "name": r.get("name") or "",
+                "number": r.get("number") or "", "rep": r.get("rep") or "",
+                "rows": r.get("items") or [], "prev_debt": float(r.get("prev_debt") or 0),
+                "discount": float(r.get("discount") or 0), "paid": float(r.get("paid") or 0),
+                "total": float(r.get("total") or 0), "cancelled": bool(r.get("cancelled")),
+                "line_tax": float(r.get("line_tax") or 0),
+            })
+        return out
+    return _local_load()["receipts"]
+
+
+def add_receipt(rec):
+    # يرجع رقم الوصل (تسلسلي من قاعدة البيانات)
+    if USE_DB:
+        row = {
+            "date": rec["date"], "time": rec["time"], "due": rec["due"], "name": rec["name"],
+            "number": rec["number"], "rep": rec["rep"], "items": rec["rows"],
+            "prev_debt": rec["prev_debt"], "discount": rec["discount"], "paid": rec["paid"],
+            "total": rec["total"], "cancelled": False,
+        }
+        if rec.get("line_tax"):
+            row["line_tax"] = rec["line_tax"]      # يحتاج عمود line_tax (موجود بملف SQL المحدّث)
+        no = _sb().insert("receipts", row)[0]["no"]
+    else:
+        d = _local_load()
+        d["last_no"] += 1
+        no = d["last_no"]
+        r2 = dict(rec)
+        r2["no"] = no
+        r2["cancelled"] = False
+        d["receipts"].append(r2)
+        _local_save(d)
+    load_receipts.clear()
+    return no
+
+
+def set_receipt_cancelled(no, flag):
+    if USE_DB:
+        _sb().update("receipts", "no", no, {"cancelled": bool(flag)})
+    else:
+        d = _local_load()
+        for r in d["receipts"]:
+            if r["no"] == no:
+                r["cancelled"] = bool(flag)
+        _local_save(d)
+    load_receipts.clear()
+
+
+# ---- حركات المخزن (استلام / مسترجع) ----
+@st.cache_data(ttl=30, show_spinner=False)
+def load_movements():
+    if USE_DB:
+        out = []
+        for r in _sb().get_all("stock_movements", {"select": "*", "order": "date.asc,id.asc"}):
+            out.append({"id": r["id"], "date": r["date"], "item": r["item"], "kind": r["kind"],
+                        "qty": num_or_none(r["qty"]), "note": r.get("note") or ""})
+        return out
+    return [dict(m, qty=num_or_none(m.get("qty"))) for m in _local_load()["movements"]]
+
+
+def add_movements(items):
+    if USE_DB:
+        _sb().insert("stock_movements", items)
+    else:
+        d = _local_load()
+        for m in items:
+            m2 = dict(m)
+            m2["id"] = d["next_mov"]
+            d["next_mov"] += 1
+            d["movements"].append(m2)
+        _local_save(d)
+    load_movements.clear()
+
+
+def update_movement(mid, data):
+    if USE_DB:
+        _sb().update("stock_movements", "id", mid, data)
+    else:
+        d = _local_load()
+        for m in d["movements"]:
+            if m["id"] == mid:
+                m.update(data)
+        _local_save(d)
+    load_movements.clear()
+
+
+def delete_movement(mid):
+    if USE_DB:
+        _sb().delete("stock_movements", "id", "eq", mid)
+    else:
+        d = _local_load()
+        d["movements"] = [m for m in d["movements"] if m["id"] != mid]
+        _local_save(d)
+    load_movements.clear()
+
+
+# =====================  قراءة ملف الوكلاء  =====================
+def _decode_text(raw):
+    if raw[:3] == b"\xef\xbb\xbf":
+        return raw.decode("utf-8-sig", errors="ignore")
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return raw.decode("utf-16", errors="ignore")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("cp1256", errors="ignore")
+
+
+def _read_table(raw):
+    # يتعرف على نوع الملف الحقيقي (xlsx / xls / html / csv) بغض النظر عن امتداده
+    head = raw[:2048]
+    if head[:4] == b"PK\x03\x04":
+        return pd.read_excel(BytesIO(raw), dtype=str, engine="openpyxl", usecols=[0, 1, 2])
+    if head[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+        return pd.read_excel(BytesIO(raw), dtype=str, engine="xlrd", usecols=[0, 1, 2])
+    text = _decode_text(raw)
+    low = head.lower()
+    if b"<html" in low or b"<table" in low or b"<!doctype" in low:
+        from io import StringIO
+        return pd.read_html(StringIO(text))[0].astype(str)
+    from io import StringIO
+    sep = "\t" if text[:4096].count("\t") > text[:4096].count(",") else ","
+    return pd.read_csv(StringIO(text), sep=sep, dtype=str)
+
+
+@st.cache_data(show_spinner="جاري قراءة ملف الوكلاء (مرة وحدة بس)...", max_entries=2)
+def parse_agents(raw):
+    df = _read_table(raw)
+    cols = df.shape[1]
+    name = df.iloc[:, 0].fillna("").astype(str).str.strip()
+    num = (df.iloc[:, 1].fillna("").astype(str).str.strip() if cols > 1 else pd.Series([""] * len(df)))
+    rep = (df.iloc[:, 2].fillna("").astype(str).str.strip() if cols > 2 else pd.Series([""] * len(df)))
+    num = num.str.replace(r"\.0$", "", regex=True)
+    out = pd.DataFrame({"name": name, "number": num, "rep": rep})
+    bad = {"", "nan", "none"}
+    out = out[~out["name"].str.lower().isin(bad) & ~out["number"].str.lower().isin(bad)]
+    out = out.drop_duplicates(subset="number")
+    out["rep"] = out["rep"].where(~out["rep"].str.lower().isin(bad), "")
+    return out.to_dict("records")
+
+
+# =====================  تصميم الوصل  =====================
+def receipt_html(no, date_s, time_s, due_s, name, number, rep, rows,
+                 prev_debt, discount, paid, printable, preview, autoprint=False, line_tax=0):
+    subtotal = sum(r["qty"] * r["price"] for r in rows)
+    remaining = subtotal + line_tax - discount - paid
+    total_debt = prev_debt + remaining
+
+    body_rows = ""
+    for i, r in enumerate(rows, start=1):
+        body_rows += (
+            "<tr><td>{}</td><td class='item'>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>"
+        ).format(i, _html.escape(r["item"]), n0(r["qty"]), n0(r["price"]), n0(r["qty"] * r["price"]))
+
+    watermark = "<div class='wm'>معاينة</div>" if preview else ""
+    script = ""
+    if autoprint:
+        script = "<script>window.onload=function(){setTimeout(function(){window.print()},700)}</script>"
+    btn = ""
+    if printable:
+        btn = "<div class='noprint'><button onclick='window.print()'>🖨️ طباعة الوصل</button></div>"
+
+    return """
+<html dir="rtl"><head><meta charset="utf-8">
+<link href="https://fonts.googleapis.com/css2?family=Aref+Ruqaa:wght@700&family=Cairo:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+:root{--red:#c1121f;--ink:#111;--tint:#f6dcde;--bd:#e0a0a6;--paper:#f3f3f3}
+*{box-sizing:border-box}
+body{margin:0;font-family:'Cairo',Tahoma,sans-serif;color:var(--ink);background:#fff;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.sheet{position:relative;max-width:780px;margin:8px auto;padding:22px 26px;background:var(--paper);border:2px solid var(--red);border-radius:16px;overflow:hidden}
+.sheet>*:not(.asia):not(.wm){position:relative}
+.asia{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%) rotate(-25deg);font:700 170px Arial,Helvetica,sans-serif;color:rgba(193,18,31,.07);pointer-events:none;white-space:nowrap}
+.wm{position:absolute;top:8px;left:14px;font-size:16px;color:#888;font-weight:700}
+.head{display:flex;align-items:center;justify-content:space-between}
+.box{text-align:center;min-width:120px;padding:8px 10px;font-size:14px;background:var(--tint);border:1px solid var(--bd);border-radius:10px}
+.box b{display:block;font-size:20px}
+.sp{width:120px}
+.brand{text-align:center;flex:1}
+.brand .orn{color:var(--red);letter-spacing:10px;font-size:16px}
+.brand .t{font-family:'Aref Ruqaa',serif;font-size:clamp(54px,11vw,92px);line-height:1.1;color:var(--red);white-space:nowrap}
+.brand .ln{height:2px;width:70%;margin:0 auto 4px;background:linear-gradient(90deg,transparent,var(--red),transparent)}
+.brand .s{font-size:12px;color:var(--red);letter-spacing:5px}
+.info{display:flex;gap:12px;margin:14px 0}
+.cust{flex:2;border:1px solid var(--bd);border-radius:10px;overflow:hidden}
+.cust div{display:flex;border-bottom:1px solid var(--bd)}
+.cust div:last-child{border:0}
+.cust span{background:var(--tint);padding:6px 12px;width:105px;font-weight:600;font-size:13px}
+.cust em{font-style:normal;padding:6px 12px;font-weight:700;flex:1}
+.meta{flex:3;display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+.meta div{border:1px solid var(--bd);border-radius:10px;text-align:center;overflow:hidden}
+.meta .h{background:var(--tint);font-size:12px;padding:4px;border:0;border-radius:0}
+.meta .v{padding:6px 2px;font-weight:700;font-size:15px;border:0;border-radius:0}
+table{width:100%;border-collapse:collapse}
+th{background:var(--tint);padding:8px;font-size:14px;border:1px solid var(--bd)}
+td{padding:8px;text-align:center;font-size:15px;font-weight:600;border:1px solid #ecc3c7}
+td.item{text-align:right}
+.bottom{margin-top:14px;max-width:340px}
+.tot{border:1px solid var(--bd);border-radius:10px;overflow:hidden}
+.tot div{display:flex;justify-content:space-between;padding:6px 12px;border-bottom:1px solid var(--bd)}
+.tot div:last-child{border:0}
+.tot .rem{background:var(--tint);font-weight:700;font-size:17px}
+.sigs{display:flex;gap:14px;margin-top:6px}
+.sigs div{flex:1;text-align:center;font-size:13px}
+.sigs hr{border:0;border-top:1px dashed #444;margin:40px 8px 4px}
+.foot{text-align:center;margin-top:12px;color:var(--red);font-size:13px;letter-spacing:4px}
+.noprint{text-align:center;margin:10px}
+button{background:#333;color:#fff;border:0;border-radius:8px;padding:10px 28px;font-size:16px;cursor:pointer;font-family:inherit}
+@media print{.noprint{display:none} body{background:#fff} .sheet{margin:0}}
+</style></head><body>
+<div class="sheet"><div class="asia">Asiacell</div>{wm}
+ <div class="head">
+  <div class="box">وصل تجهيز<b>مبيعات</b></div>
+  <div class="brand">
+   <div class="orn">❖ ✦ ❖</div>
+   <div class="t">بريق الأنوار</div>
+   <div class="ln"></div>
+   <div class="s">BAREEQ AL-ANWAR</div>
+  </div>
+  <div class="sp"></div>
+ </div>
+ <div class="info">
+  <div class="cust">
+   <div><span>الاسم</span><em>{name}</em></div>
+   <div><span>رقم المكتب</span><em>{number}</em></div>
+   <div><span>المندوب</span><em>{rep}</em></div>
+  </div>
+  <div class="meta">
+   <div><div class="h">رقم الوصل</div><div class="v">{no}</div></div>
+   <div><div class="h">التاريخ</div><div class="v">{date}</div></div>
+   <div><div class="h">الوقت</div><div class="v">{time}</div></div>
+   <div><div class="h">الاستحقاق</div><div class="v">{due}</div></div>
+   <div style="grid-column:span 4"><div class="h">الرصيد الحالي</div><div class="v" style="font-size:20px">{debt}</div></div>
+  </div>
+ </div>
+ <table>
+  <tr><th>م</th><th>الصنف</th><th>الكمية</th><th>السعر</th><th>الإجمالي</th></tr>
+  {rows}
+ </table>
+ <div class="bottom">
+  <div class="tot">
+   <div><span>الإجمالي</span><b>{subtotal}</b></div>
+   <div><span>ضريبة خطوط</span><b>{tax}</b></div>
+   <div><span>الخصم</span><b>{discount}</b></div>
+   <div><span>المدفوع</span><b>{paid}</b></div>
+   <div class="rem"><span>الباقي</span><b>{remaining}</b></div>
+   <div><span>الدين السابق</span><b>{prev}</b></div>
+   <div><span>الدين الكلي</span><b>{debt}</b></div>
+  </div>
+ </div>
+ <div class="sigs"><div><hr>توقيع المستلم</div><div><hr>توقيع المجهّز</div><div><hr>توقيع مدير المبيعات</div></div>
+ <div class="foot">✦ شكراً لتعاملكم معنا ✦</div>
+</div>
+{btn}{script}
+</body></html>
+""".replace("{wm}", watermark).replace("{name}", _html.escape(name)).replace(
+        "{number}", _html.escape(number)).replace("{rep}", _html.escape(rep)).replace(
+        "{no}", str(no)).replace("{date}", date_s).replace("{time}", time_s).replace(
+        "{due}", due_s).replace("{rows}", body_rows).replace("{subtotal}", n0(subtotal)).replace(
+        "{discount}", n0(discount)).replace("{paid}", n0(paid)).replace(
+        "{remaining}", n0(remaining)).replace("{prev}", n0(prev_debt)).replace(
+        "{debt}", n0(total_debt)).replace("{btn}", btn).replace("{script}", script).replace("{tax}", n0(line_tax))
+
+
+
+
+
+# =====================  حسابات المخزن  =====================
+def stock_report(settings, receipts, movements, start, end):
+    # start / end: تواريخ نصية YYYY-MM-DD (شاملة)
+    items = STOCK_ITEMS
+    base_date = settings["base_date"]
+    opening = {i: float(settings["base_qty"].get(i, 0) or 0) for i in items}
+    got = {i: 0.0 for i in items}
+    ret = {i: 0.0 for i in items}
+    out = {i: 0.0 for i in items}
+    untracked = {}
+    for m in movements:
+        it, d, q_ = m["item"], m["date"], m.get("qty")
+        if q_ is None or it not in opening or d < base_date or d > end:
+            continue
+        if d < start:
+            opening[it] += q_
+        elif m["kind"] == "in":
+            got[it] += q_
+        else:
+            ret[it] += q_
+    for r in receipts:
+        d = r["date"]
+        if r.get("cancelled") or d < base_date or d > end:
+            continue
+        for row in r["rows"]:
+            tgt = ITEM_TO_STOCK.get(row["item"])
+            if tgt is None:
+                if d >= start:
+                    untracked[row["item"]] = untracked.get(row["item"], 0) + row["qty"]
+            elif d < start:
+                opening[tgt] -= row["qty"]
+            else:
+                out[tgt] += row["qty"]
+    rows = []
+    for i in items:
+        rows.append([i, got[i], opening[i], out[i], ret[i], opening[i] + got[i] + ret[i] - out[i]])
+    return rows, untracked
+
+
+def stock_table_html(head1, head2, rows):
+    def td(v, bg, blank_zero=False):
+        if isinstance(v, float):
+            txt = "" if (blank_zero and v == 0) else "{:,.0f}".format(v)
+        else:
+            txt = _html.escape(str(v))
+        return ("<td style='background:" + bg + ";color:#000;border:1px solid #888;padding:10px'>" + txt + "</td>")
+
+    h = ("<div dir='rtl' style='overflow-x:auto'><table style='border-collapse:collapse;width:100%;"
+         "text-align:center;font-size:18px;font-weight:700'>")
+    h += "<tr><td colspan='6' style='background:#fff;color:#000;border:1px solid #888;padding:12px;font-size:22px'>" + head1 + "</td></tr>"
+    h += "<tr><td colspan='6' style='background:#278b96;color:#000;border:1px solid #888;padding:10px'>" + head2 + "</td></tr>"
+    h += "<tr><td colspan='6' style='background:#c4b27c;color:#000;border:1px solid #888;padding:10px'>جرد مخزن البريق</td></tr>"
+    heads = [("الصنف", "#9a8a56"), ("استلام", "#d0d0d0"), ("المخزن", "#d0d0d0"),
+             ("التجهيز", "#9a8a56"), ("المسترجع", "#d0d0d0"), ("المتبقي", "#d0d0d0")]
+    h += "<tr>" + "".join(
+        "<td style='background:" + bg + ";color:#000;border:1px solid #888;padding:10px'>" + t + "</td>"
+        for t, bg in heads) + "</tr>"
+    for r in rows:
+        h += "<tr>" + td(r[0], "#e6e6e6") + td(r[1], "#e6d9b6", True) + td(r[2], "#e6d9b6") \
+             + td(r[3], "#e6d9b6", True) + td(r[4], "#e6d9b6", True) + td(r[5], "#e6e6e6") + "</tr>"
+    h += "</table></div>"
+    return h
+
+
+
+
+# =====================  الواجهة  =====================
+st.title("✦ بريق الأنوار ✦")
+
+# على Streamlit Cloud الملفات المحلية تنمسح عند كل إعادة تشغيل، فنمنع العمل بدون قاعدة بيانات
+ON_CLOUD = BASE.startswith("/mount") or BASE.startswith("/app")
+if not USE_DB and ON_CLOUD:
+    st.error("⚠️ قاعدة البيانات مو مربوطة، والبيانات (المخزن والوصولات) راح تضيع مع أي تحديث للصفحة. "
+             "وقفت التطبيق لحد ما تربطها.")
+    st.markdown(
+        "1. اعمل مشروع مجاني بـ supabase.com\n"
+        "2. SQL Editor ← الصق ملف `supabase_setup.sql` ← Run\n"
+        "3. Streamlit Cloud ← Settings ← Secrets وأضف:\n"
+    )
+    st.code('SUPABASE_URL = "https://xxxx.supabase.co"\nSUPABASE_KEY = "مفتاح service_role"')
+    st.stop()
+
+try:
+    agents = load_agents()
+    settings = load_settings()
+    receipts = load_receipts()
+    movements = load_movements()
+except Exception as e:
+    st.error("تعذر الاتصال بقاعدة البيانات: " + str(e))
+    st.info("تأكد من SUPABASE_URL و SUPABASE_KEY بالـ Secrets، ومن تشغيل ملف supabase_setup.sql.")
+    st.stop()
+
+if USE_DB and SB_KEY.startswith("sb_publishable_"):
+    st.error("المفتاح اللي حاطه بالـ Secrets هو المفتاح العام (Publishable) وما يكدر يكتب بالقاعدة. "
+             "ارجع لـ Supabase ← Project Settings ← API Keys وانسخ مفتاح Secret (يبدأ بـ sb_secret_) "
+             "أو service_role من Legacy API keys.")
+    st.stop()
+
+if USE_DB:
+    _kind = "secret" if SB_KEY.startswith("sb_secret_") else ("legacy" if SB_KEY.startswith("eyJ") else "؟")
+    st.caption("✅ متصل بقاعدة البيانات (نوع المفتاح: " + _kind + ")")
+else:
+    st.warning("⚠️ قاعدة البيانات مو مربوطة: البيانات تنحفظ مؤقتاً بملف محلي وتضيع عند إعادة التشغيل. "
+               "أضف SUPABASE_URL و SUPABASE_KEY بالـ Secrets.")
+
+tab_dispatch, tab_store, tab_receipts, tab_reports = st.tabs(
+    ["التجهيز", "المخزن", "الوصولات", "التقارير"]
+)
+
+# ---------------- تبويب التجهيز ----------------
+with tab_dispatch:
+    with st.expander("ملف الوكلاء", expanded=not agents):
+        up = st.file_uploader("ارفع ملف الوكلاء (مرة وحدة وينحفظ بقاعدة البيانات)", key="agents_up")
+        if up is not None:
+            sig = up.name + "|" + str(up.size)
+            if st.session_state.get("agents_sig") != sig:
+                try:
+                    agents_new = parse_agents(up.getvalue())
+                    if agents_new:
+                        save_agents(agents_new)
+                        st.session_state["agents_sig"] = sig
+                        agents = agents_new
+                        st.success("تم تحميل " + str(len(agents_new)) + " مكتب")
+                    else:
+                        st.error("انقرأ الملف بس ما لكيت مكاتب. المطلوب: A اسم المكتب، B الرقم، C المندوب.")
+                except Exception as e:
+                    st.error("تعذر قراءة/حفظ الملف: " + repr(e))
+        if agents:
+            st.caption("عدد المكاتب المحفوظة: " + str(len(agents)))
+
+    seen = {}
+    for a_ in agents:
+        seen[a_["name"]] = seen.get(a_["name"], 0) + 1
+    labels = [a_["name"] if seen[a_["name"]] == 1 else a_["name"] + " - " + a_["number"] for a_ in agents]
+
+    kv = str(st.session_state.get("form_v", 0))
+    nxt = (max([r["no"] for r in receipts]) + 1) if receipts else 1
+    today = now_iraq().date()
+
+    # الوصل يسار، التجهيز (الإدخال) يمين
+    col_receipt, col_form = st.columns([3, 2], gap="large")
+
+    with col_form:
+        st.subheader("التجهيز")
+        idx = st.selectbox("اسم المكتب (اكتب للبحث)", range(len(agents)),
+                           format_func=lambda i: labels[i], index=None,
+                           placeholder="ابحث عن المكتب...", key="office_sel" + kv)
+        man_name = man_num = man_rep = ""
+        if idx is not None:
+            ag = agents[idx]
+            st.caption("رقم المكتب: " + ag["number"] + "   |   المندوب: " + (ag["rep"] or "-"))
+        else:
+            if not agents:
+                st.warning("ما انحمل ملف الوكلاء، اكتب المكتب يدوياً.")
+            man_name = st.text_input("اسم المكتب (يدوي)", key="mn" + kv)
+            m2, m3 = st.columns(2)
+            with m2:
+                man_num = st.text_input("رقم المكتب (يدوي)", key="mm" + kv)
+            with m3:
+                man_rep = st.text_input("المندوب (يدوي)", key="mr" + kv)
+
+        d1, d2 = st.columns(2)
+        with d1:
+            date_val = st.date_input("التاريخ", value=today, key="d_date" + kv)
+        with d2:
+            due_val = st.date_input("الاستحقاق", value=today, key="d_due" + kv)
+
+        st.write("الأصناف (الكمية والسعر يدوي، والإجمالي يتحسب):")
+        base = pd.DataFrame({"الصنف": ["ريد"], "الكمية": [0], "السعر": [0]})
+        edited = st.data_editor(
+            base, num_rows="dynamic", use_container_width=True, key="items_ed" + kv,
+            column_config={
+                "الصنف": st.column_config.SelectboxColumn("الصنف", options=ITEMS, required=True),
+                "الكمية": st.column_config.NumberColumn("الكمية", min_value=0, step=1, format="%d"),
+                "السعر": st.column_config.NumberColumn("السعر", min_value=0, step=250, format="%d"),
+            },
+        )
+        k1, k2, k3 = st.columns(3)
+        with k1:
+            prev_debt = st.number_input("الدين السابق", min_value=0, value=0, step=1000, key="pd" + kv)
+        with k2:
+            discount = st.number_input("الخصم", min_value=0, value=0, step=1000, key="ds" + kv)
+        with k3:
+            paid = st.number_input("المدفوع", min_value=0, value=0, step=1000, key="pa" + kv)
+        line_tax = st.number_input("ضريبة خطوط", min_value=0, value=0, step=1000, key="lt" + kv)
+
+    rows = []
+    for _, r in edited.iterrows():
+        if pd.notna(r["الصنف"]) and pd.notna(r["الكمية"]) and pd.notna(r["السعر"]) and r["الكمية"] > 0:
+            rows.append({"item": str(r["الصنف"]), "qty": float(r["الكمية"]), "price": float(r["السعر"])})
+
+    cur_name = agents[idx]["name"] if idx is not None else (man_name or "—")
+    cur_num = agents[idx]["number"] if idx is not None else (man_num or "—")
+    cur_rep = agents[idx]["rep"] if idx is not None else (man_rep or "—")
+
+    with col_receipt:
+        rec = st.session_state.get("final_rec")
+        if rec:
+            st.success("تم حفظ الوصل رقم " + str(rec["no"]) + " (وانخصم من المخزن تلقائياً)")
+            auto = st.session_state.pop("autoprint", False)
+            components.html(
+                receipt_html(rec["no"], rec["date"], rec["time"], rec["due"], rec["name"],
+                             rec["number"], rec["rep"], rec["rows"], rec["prev_debt"],
+                             rec["discount"], rec["paid"], printable=True, preview=False,
+                             autoprint=auto, line_tax=rec.get("line_tax", 0)),
+                height=800, scrolling=True,
+            )
+            if st.button("➕ وصل جديد", type="primary", use_container_width=True):
+                st.session_state["form_v"] = int(kv) + 1
+                st.session_state.pop("final_rec", None)
+                st.rerun()
+        else:
+            components.html(
+                receipt_html(nxt, str(date_val), fmt_time(now_iraq()), str(due_val), cur_name,
+                             cur_num, cur_rep, rows, prev_debt, discount, paid,
+                             printable=False, preview=True, line_tax=line_tax),
+                height=760, scrolling=True,
+            )
+            if st.button("🖨️ طباعة وحفظ الوصل", type="primary", use_container_width=True):
+                if cur_name == "—":
+                    st.error("اختار المكتب أو اكتب اسمه أول.")
+                elif not rows:
+                    st.error("اكتب كمية صنف واحد على الأقل.")
+                else:
+                    new_rec = {
+                        "date": str(date_val), "time": fmt_time(now_iraq()), "due": str(due_val),
+                        "name": cur_name, "number": cur_num, "rep": cur_rep, "rows": rows,
+                        "prev_debt": prev_debt, "discount": discount, "paid": paid, "line_tax": line_tax,
+                        "total": sum(r["qty"] * r["price"] for r in rows) + line_tax,
+                    }
+                    try:
+                        new_rec["no"] = add_receipt(new_rec)
+                        st.session_state["final_rec"] = new_rec
+                        st.session_state["autoprint"] = True
+                        st.rerun()
+                    except Exception as e:
+                        st.error("ما كدرت أحفظ الوصل: " + str(e))
+
+# ---------------- تبويب المخزن ----------------
+with tab_store:
+    st.subheader("جرد مخزن البريق")
+    today_d = now_iraq().date()
+
+    mode = st.radio("نوع الجرد", ["يومي", "شهري"], horizontal=True, key="st_mode")
+    if mode == "يومي":
+        p_day = st.date_input("التاريخ", value=today_d, key="st_day")
+        start_d = end_d = p_day
+        head1 = str(p_day.day) + "/" + str(p_day.month) + "/" + str(p_day.year)
+        head2 = DAYS_AR[p_day.weekday()]
+    else:
+        mc1, mc2 = st.columns(2)
+        with mc1:
+            p_year = st.number_input("السنة", min_value=2024, max_value=2100, value=today_d.year, step=1, key="st_year")
+        with mc2:
+            p_month = st.selectbox("الشهر", list(range(1, 13)), index=today_d.month - 1,
+                                   format_func=lambda m_: MONTHS_AR[m_ - 1], key="st_month")
+        start_d = date(int(p_year), int(p_month), 1)
+        end_d = date(int(p_year), int(p_month), calendar.monthrange(int(p_year), int(p_month))[1])
+        head1 = "شهر " + MONTHS_AR[int(p_month) - 1] + " " + str(int(p_year))
+        head2 = "من " + str(start_d.day) + "/" + str(start_d.month) + " إلى " + str(end_d.day) + "/" + str(end_d.month)
+
+    report, untracked = stock_report(settings, receipts, movements, str(start_d), str(end_d))
+    if str(start_d) < settings["base_date"]:
+        st.warning("الفترة قبل تاريخ الرصيد الافتتاحي (" + settings["base_date"] + ")، الأرقام تبدأ منه.")
+    st.markdown(stock_table_html(head1, head2, report), unsafe_allow_html=True)
+    if untracked:
+        st.caption("أصناف مجهّزة مو داخل الجرد: " + " ، ".join(k + " (" + n0(v) + ")" for k, v in untracked.items()))
+
+    xdf = pd.DataFrame(report, columns=["الصنف", "استلام", "المخزن", "التجهيز", "المسترجع", "المتبقي"])
+    xbuf = BytesIO()
+    xdf.to_excel(xbuf, index=False)
+    st.download_button("⬇️ تحميل الجرد (إكسل)", data=xbuf.getvalue(),
+                       file_name="جرد_المخزن_" + str(end_d) + ".xlsx",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    st.caption("المتبقي = المخزن (العابر) + الاستلام + المسترجع − التجهيز. التجهيز ينخصم تلقائياً من الوصولات.")
+
+    # ---- استلام أوردر ----
+    rv = str(st.session_state.get("rc_v", 0))
+    with st.expander("➕ استلام أوردر جديد"):
+        r1, r2 = st.columns(2)
+        with r1:
+            r_date = st.date_input("تاريخ الاستلام", value=today_d, key="rc_date" + rv)
+        with r2:
+            r_ref = st.text_input("رقم / ملاحظة الأوردر", key="rc_ref" + rv)
+        r_ed = st.data_editor(
+            pd.DataFrame({"الصنف": [STOCK_ITEMS[0]], "الكمية": [0]}),
+            num_rows="dynamic", use_container_width=True, key="rc_ed" + rv,
+            column_config={
+                "الصنف": st.column_config.SelectboxColumn("الصنف", options=STOCK_ITEMS, required=True),
+                "الكمية": st.column_config.NumberColumn("الكمية", min_value=0, step=1, format="%d"),
+            },
+        )
+        if st.button("حفظ الاستلام", type="primary", key="rc_save"):
+            batch = []
+            for _, r in r_ed.iterrows():
+                if pd.notna(r["الصنف"]) and pd.notna(r["الكمية"]) and r["الكمية"] > 0 and r["الصنف"] in STOCK_ITEMS:
+                    batch.append({"date": str(r_date), "item": str(r["الصنف"]), "kind": "in",
+                                  "qty": float(r["الكمية"]), "note": r_ref})
+            if not batch:
+                st.error("اكتب كمية صنف واحد على الأقل.")
+            else:
+                try:
+                    add_movements(batch)
+                    st.session_state["rc_v"] = int(rv) + 1
+                    st.rerun()
+                except Exception as e:
+                    st.error("ما انحفظ: " + str(e))
+
+    # ---- مسترجع ----
+    tv = str(st.session_state.get("rt_v", 0))
+    with st.expander("↩️ تسجيل مسترجع"):
+        t1, t2, t3 = st.columns(3)
+        with t1:
+            t_date = st.date_input("التاريخ", value=today_d, key="rt_date" + tv)
+        with t2:
+            t_item = st.selectbox("الصنف", STOCK_ITEMS, key="rt_item" + tv)
+        with t3:
+            t_qty = st.number_input("الكمية", min_value=0, value=0, step=1, key="rt_qty" + tv)
+        t_note = st.text_input("المكتب / السبب", key="rt_note" + tv)
+        if st.button("حفظ المسترجع", type="primary", key="rt_save"):
+            if t_qty <= 0:
+                st.error("اكتب الكمية.")
+            else:
+                try:
+                    add_movements([{"date": str(t_date), "item": t_item, "kind": "ret",
+                                    "qty": float(t_qty), "note": t_note}])
+                    st.session_state["rt_v"] = int(tv) + 1
+                    st.rerun()
+                except Exception as e:
+                    st.error("ما انحفظ: " + str(e))
+
+    # ---- سجل الحركات: تعديل وحذف ----
+    ev = str(st.session_state.get("mv_v", 0))
+    with st.expander("✏️ تعديل وحذف الاستلام والمسترجع"):
+        st.caption("عدّل مباشرة بالجدول. للحذف حدّد الصف (المربع بأول الصف) واضغط أيقونة الحذف 🗑️ أو Delete، بعدها اضغط حفظ التعديلات.")
+        bad_movs = [m_ for m_ in movements if m_.get("qty") is None or m_["qty"] <= 0]
+        if bad_movs:
+            st.warning("في " + str(len(bad_movs)) + " حركة بدون كمية (ما تنحسب بالجرد). اكتب الكمية لكل وحدة منها، أو احذفها كلها بالزر:")
+            if st.button("🧹 حذف الحركات اللي بدون كمية", key="mv_clean"):
+                try:
+                    for m_ in bad_movs:
+                        delete_movement(m_["id"])
+                    st.session_state["mv_v"] = int(ev) + 1
+                    st.rerun()
+                except Exception as e:
+                    st.error("ما انحذفت: " + str(e))
+        mdf = pd.DataFrame(
+            [{"id": m_["id"], "التاريخ": date.fromisoformat(str(m_["date"])), "الصنف": m_["item"],
+              "النوع": KIND_LBL[m_["kind"]], "الكمية": float(m_["qty"]), "ملاحظة": m_.get("note", "")}
+             for m_ in reversed(movements)],
+            columns=["id", "التاريخ", "الصنف", "النوع", "الكمية", "ملاحظة"],
+        )
+        m_ed = st.data_editor(
+            mdf, num_rows="dynamic", use_container_width=True, hide_index=True,
+            disabled=["id"], key="mv_ed" + ev,
+            column_config={
+                "id": None,
+                "التاريخ": st.column_config.DateColumn("التاريخ", format="YYYY-MM-DD"),
+                "الصنف": st.column_config.SelectboxColumn("الصنف", options=STOCK_ITEMS, required=True),
+                "النوع": st.column_config.SelectboxColumn("النوع", options=list(KIND_REV.keys()), required=True),
+                "الكمية": st.column_config.NumberColumn("الكمية", min_value=0, step=1, format="%d"),
+            },
+        )
+        if st.button("💾 حفظ التعديلات", type="primary", key="mv_save"):
+            old = {m_["id"]: m_ for m_ in movements}
+            keep, to_add, to_upd, errs = set(), [], [], []
+            for pos, (_, r) in enumerate(m_ed.iterrows(), start=1):
+                has_id = pd.notna(r["id"])
+                if not has_id and pd.isna(r["الصنف"]) and pd.isna(r["التاريخ"]):
+                    continue
+                ok = (pd.notna(r["التاريخ"]) and r["الصنف"] in STOCK_ITEMS and r["النوع"] in KIND_REV
+                      and pd.notna(r["الكمية"]) and r["الكمية"] > 0)
+                if not ok:
+                    errs.append(pos)
+                    continue
+                rowd = {"date": pd.Timestamp(r["التاريخ"]).date().isoformat(), "item": str(r["الصنف"]),
+                        "kind": KIND_REV[r["النوع"]], "qty": float(r["الكمية"]),
+                        "note": "" if pd.isna(r["ملاحظة"]) else str(r["ملاحظة"])}
+                if has_id:
+                    mid = int(r["id"])
+                    keep.add(mid)
+                    o = old.get(mid)
+                    if o and (o["date"] != rowd["date"] or o["item"] != rowd["item"] or o["kind"] != rowd["kind"]
+                              or o["qty"] is None or abs(o["qty"] - rowd["qty"]) > 1e-9
+                              or (o.get("note") or "") != rowd["note"]):
+                        to_upd.append((mid, rowd))
+                else:
+                    to_add.append(rowd)
+            if errs:
+                st.error("الصفوف رقم " + " ، ".join(str(x) for x in errs)
+                         + " ناقصة: اكتب الكمية (أكبر من 0) أو احذف الصف، وبعدها اضغط حفظ.")
+            else:
+                try:
+                    for mid in old:
+                        if mid not in keep:
+                            delete_movement(mid)
+                    for mid, rowd in to_upd:
+                        update_movement(mid, rowd)
+                    if to_add:
+                        add_movements(to_add)
+                    st.session_state["mv_v"] = int(ev) + 1
+                    st.rerun()
+                except Exception as e:
+                    st.error("ما انحفظ: " + str(e))
+
+    # ---- الرصيد الافتتاحي ----
+    with st.expander("⚙️ الرصيد الافتتاحي (المخزن العابر)"):
+        st.caption("الكميات الموجودة بأول يوم من تاريخ البداية. من هنا يبدأ الترحيل من يوم ليوم ومن شهر لشهر.")
+        try:
+            bd0 = date.fromisoformat(str(settings["base_date"]))
+        except Exception:
+            bd0 = date(2026, 11, 1)
+        b_date = st.date_input("تاريخ البداية", value=bd0, key="bs_date")
+        b_ed = st.data_editor(
+            pd.DataFrame({"الصنف": STOCK_ITEMS,
+                          "الكمية": [to_int(settings["base_qty"].get(i_, 0)) for i_ in STOCK_ITEMS]}),
+            use_container_width=True, hide_index=True, disabled=["الصنف"], key="bs_ed",
+            column_config={"الكمية": st.column_config.NumberColumn("الكمية", min_value=0, step=1, format="%d")},
+        )
+        if st.button("حفظ الرصيد الافتتاحي", key="bs_save"):
+            try:
+                save_setting("base_date", str(b_date))
+                save_setting("base_qty", {str(r["الصنف"]): to_int(r["الكمية"]) for _, r in b_ed.iterrows()})
+                st.success("انحفظ")
+                st.rerun()
+            except Exception as e:
+                st.error("ما انحفظ: " + str(e))
+
+# ---------------- تبويب الوصولات ----------------
+with tab_receipts:
+    if not receipts:
+        st.info("ما كو وصولات محفوظة بعد.")
+    else:
+        df = pd.DataFrame([{
+            "رقم الوصل": r["no"], "التاريخ": r["date"], "المكتب": r["name"],
+            "الإجمالي": r["total"], "ملغي": "نعم" if r.get("cancelled") else "",
+        } for r in reversed(receipts)])
+        st.dataframe(df, use_container_width=True, hide_index=True)
+        pick = st.selectbox("اختار وصل", [r["no"] for r in reversed(receipts)])
+        rec = next(r for r in receipts if r["no"] == pick)
+        if rec.get("cancelled"):
+            st.warning("هذا الوصل ملغي (ما ينحسب بالمخزن).")
+            if st.button("↩️ إرجاع الوصل (إلغاء الإلغاء)"):
+                set_receipt_cancelled(pick, False)
+                st.rerun()
+        else:
+            if st.button("🚫 إلغاء الوصل (يرجّع الخطوط للمخزن)"):
+                set_receipt_cancelled(pick, True)
+                st.rerun()
+        components.html(
+            receipt_html(rec["no"], rec["date"], rec["time"], rec["due"], rec["name"],
+                         rec["number"], rec["rep"], rec["rows"], rec["prev_debt"],
+                         rec["discount"], rec["paid"], printable=True, preview=bool(rec.get("cancelled")),
+                         line_tax=rec.get("line_tax", 0)),
+            height=780, scrolling=True,
+        )
+
+# ---------------- تبويب التقارير ----------------
+with tab_reports:
+    st.info("هنا نضيف تقاريرك الحالية (التوزيع، الكوالتي، الحافز...) بعد ما نخلص المخزن.")
