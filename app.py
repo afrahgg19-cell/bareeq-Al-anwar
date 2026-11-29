@@ -79,6 +79,14 @@ def n0(v):
     return "{:,.0f}".format(v)
 
 
+def num_or_none(v):
+    try:
+        f = float(v)
+        return None if f != f else f
+    except Exception:
+        return None
+
+
 def to_int(v):
     try:
         f = float(v)
@@ -256,9 +264,9 @@ def load_movements():
         out = []
         for r in _sb().get_all("stock_movements", {"select": "*", "order": "date.asc,id.asc"}):
             out.append({"id": r["id"], "date": r["date"], "item": r["item"], "kind": r["kind"],
-                        "qty": float(r["qty"]), "note": r.get("note") or ""})
+                        "qty": num_or_none(r["qty"]), "note": r.get("note") or ""})
         return out
-    return _local_load()["movements"]
+    return [dict(m, qty=num_or_none(m.get("qty"))) for m in _local_load()["movements"]]
 
 
 def add_movements(items):
@@ -473,15 +481,15 @@ def stock_report(settings, receipts, movements, start, end):
     out = {i: 0.0 for i in items}
     untracked = {}
     for m in movements:
-        it, d = m["item"], m["date"]
-        if it not in opening or d < base_date or d > end:
+        it, d, q_ = m["item"], m["date"], m.get("qty")
+        if q_ is None or it not in opening or d < base_date or d > end:
             continue
         if d < start:
-            opening[it] += m["qty"]
+            opening[it] += q_
         elif m["kind"] == "in":
-            got[it] += m["qty"]
+            got[it] += q_
         else:
-            ret[it] += m["qty"]
+            ret[it] += q_
     for r in receipts:
         d = r["date"]
         if r.get("cancelled") or d < base_date or d > end:
@@ -530,6 +538,19 @@ def stock_table_html(head1, head2, rows):
 
 # =====================  الواجهة  =====================
 st.title("✦ بريق الأنوار ✦")
+
+# على Streamlit Cloud الملفات المحلية تنمسح عند كل إعادة تشغيل، فنمنع العمل بدون قاعدة بيانات
+ON_CLOUD = BASE.startswith("/mount") or BASE.startswith("/app")
+if not USE_DB and ON_CLOUD:
+    st.error("⚠️ قاعدة البيانات مو مربوطة، والبيانات (المخزن والوصولات) راح تضيع مع أي تحديث للصفحة. "
+             "وقفت التطبيق لحد ما تربطها.")
+    st.markdown(
+        "1. اعمل مشروع مجاني بـ supabase.com\n"
+        "2. SQL Editor ← الصق ملف `supabase_setup.sql` ← Run\n"
+        "3. Streamlit Cloud ← Settings ← Secrets وأضف:\n"
+    )
+    st.code('SUPABASE_URL = "https://xxxx.supabase.co"\nSUPABASE_KEY = "مفتاح service_role"')
+    st.stop()
 
 try:
     agents = load_agents()
@@ -775,7 +796,18 @@ with tab_store:
     # ---- سجل الحركات: تعديل وحذف ----
     ev = str(st.session_state.get("mv_v", 0))
     with st.expander("✏️ تعديل وحذف الاستلام والمسترجع"):
-        st.caption("عدّل مباشرة بالجدول. للحذف حدّد الصف واضغط Delete (أو أيقونة الحذف). بعدها اضغط حفظ التعديلات.")
+        st.caption("عدّل مباشرة بالجدول. للحذف حدّد الصف (المربع بأول الصف) واضغط أيقونة الحذف 🗑️ أو Delete، بعدها اضغط حفظ التعديلات.")
+        bad_movs = [m_ for m_ in movements if m_.get("qty") is None or m_["qty"] <= 0]
+        if bad_movs:
+            st.warning("في " + str(len(bad_movs)) + " حركة بدون كمية (ما تنحسب بالجرد). اكتب الكمية لكل وحدة منها، أو احذفها كلها بالزر:")
+            if st.button("🧹 حذف الحركات اللي بدون كمية", key="mv_clean"):
+                try:
+                    for m_ in bad_movs:
+                        delete_movement(m_["id"])
+                    st.session_state["mv_v"] = int(ev) + 1
+                    st.rerun()
+                except Exception as e:
+                    st.error("ما انحذفت: " + str(e))
         mdf = pd.DataFrame(
             [{"id": m_["id"], "التاريخ": date.fromisoformat(str(m_["date"])), "الصنف": m_["item"],
               "النوع": KIND_LBL[m_["kind"]], "الكمية": float(m_["qty"]), "ملاحظة": m_.get("note", "")}
@@ -796,14 +828,14 @@ with tab_store:
         if st.button("💾 حفظ التعديلات", type="primary", key="mv_save"):
             old = {m_["id"]: m_ for m_ in movements}
             keep, to_add, to_upd, errs = set(), [], [], []
-            for _, r in m_ed.iterrows():
+            for pos, (_, r) in enumerate(m_ed.iterrows(), start=1):
                 has_id = pd.notna(r["id"])
                 if not has_id and pd.isna(r["الصنف"]) and pd.isna(r["التاريخ"]):
                     continue
                 ok = (pd.notna(r["التاريخ"]) and r["الصنف"] in STOCK_ITEMS and r["النوع"] in KIND_REV
                       and pd.notna(r["الكمية"]) and r["الكمية"] > 0)
                 if not ok:
-                    errs.append("صف غير مكتمل أو كميته 0")
+                    errs.append(pos)
                     continue
                 rowd = {"date": pd.Timestamp(r["التاريخ"]).date().isoformat(), "item": str(r["الصنف"]),
                         "kind": KIND_REV[r["النوع"]], "qty": float(r["الكمية"]),
@@ -813,12 +845,14 @@ with tab_store:
                     keep.add(mid)
                     o = old.get(mid)
                     if o and (o["date"] != rowd["date"] or o["item"] != rowd["item"] or o["kind"] != rowd["kind"]
-                              or abs(o["qty"] - rowd["qty"]) > 1e-9 or (o.get("note") or "") != rowd["note"]):
+                              or o["qty"] is None or abs(o["qty"] - rowd["qty"]) > 1e-9
+                              or (o.get("note") or "") != rowd["note"]):
                         to_upd.append((mid, rowd))
                 else:
                     to_add.append(rowd)
             if errs:
-                st.error("في صفوف ناقصة (التاريخ/الصنف/النوع/الكمية أكبر من 0). صححها وأعد الحفظ.")
+                st.error("الصفوف رقم " + " ، ".join(str(x) for x in errs)
+                         + " ناقصة: اكتب الكمية (أكبر من 0) أو احذف الصف، وبعدها اضغط حفظ.")
             else:
                 try:
                     for mid in old:
