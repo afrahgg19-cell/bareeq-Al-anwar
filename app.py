@@ -74,17 +74,40 @@ def n0(v):
 
 
 # =====================  قراءة ملف الوكلاء  =====================
+def _decode_text(raw):
+    if raw[:3] == b"\xef\xbb\xbf":
+        return raw.decode("utf-8-sig", errors="ignore")
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return raw.decode("utf-16", errors="ignore")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("cp1256", errors="ignore")
+
+
+def _read_table(raw):
+    # يتعرف على نوع الملف الحقيقي (xlsx / xls / html / csv) بغض النظر عن امتداده
+    head = raw[:2048]
+    if head[:4] == b"PK\x03\x04":
+        return pd.read_excel(BytesIO(raw), dtype=str, engine="openpyxl")
+    if head[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
+        return pd.read_excel(BytesIO(raw), dtype=str, engine="xlrd")
+    text = _decode_text(raw)
+    low = head.lower()
+    if b"<html" in low or b"<table" in low or b"<!doctype" in low:
+        from io import StringIO
+        return pd.read_html(StringIO(text))[0].astype(str)
+    from io import StringIO
+    sep = "\t" if text[:4096].count("\t") > text[:4096].count(",") else ","
+    return pd.read_csv(StringIO(text), sep=sep, dtype=str)
+
+
 def read_agents(uploaded):
-    raw = uploaded.getvalue()
-    name = uploaded.name.lower()
-    if name.endswith(".csv"):
-        df = pd.read_csv(BytesIO(raw), dtype=str)
-    else:
-        df = pd.read_excel(BytesIO(raw), dtype=str)
+    df = _read_table(uploaded.getvalue())
     out = []
     for _, r in df.iterrows():
         office = str(r.iloc[0]).strip() if pd.notna(r.iloc[0]) else ""
-        number = str(r.iloc[1]).strip() if pd.notna(r.iloc[1]) else ""
+        number = str(r.iloc[1]).strip() if df.shape[1] > 1 and pd.notna(r.iloc[1]) else ""
         rep = str(r.iloc[2]).strip() if df.shape[1] > 2 and pd.notna(r.iloc[2]) else ""
         if number.endswith(".0"):
             number = number[:-2]
@@ -217,7 +240,7 @@ tab_dispatch, tab_store, tab_receipts, tab_reports = st.tabs(
 
 # ---------------- تبويب التجهيز ----------------
 with tab_dispatch:
-    up = st.file_uploader("ملف الوكلاء (يرفع مرة وحدة وينحفظ)", type=["xlsx", "xls", "csv"], key="agents_up")
+    up = st.file_uploader("ملف الوكلاء (يرفع مرة وحدة وينحفظ)", key="agents_up")
     if up is not None:
         try:
             agents_new = read_agents(up)
@@ -225,13 +248,15 @@ with tab_dispatch:
                 store["agents"] = agents_new
                 save_store(store)
                 st.success("تم تحميل " + str(len(agents_new)) + " مكتب")
+            else:
+                st.error("انقرأ الملف بس ما لكيت مكاتب. المطلوب: العمود A اسم المكتب، B الرقم، C المندوب.")
         except Exception as e:
-            st.error("تعذر قراءة الملف: " + str(e))
+            st.error("تعذر قراءة الملف: " + repr(e))
 
     agents = store["agents"]
     if not agents:
-        st.info("ارفع ملف الوكلاء حتى تظهر قائمة المكاتب.")
-    else:
+        st.warning("ما انحمل ملف الوكلاء. تكدر تكمل بإدخال المكتب يدوياً تحت.")
+    if True:
         # اسم المكتب (لو مكرر نضيف الرقم)
         seen = {}
         for a in agents:
@@ -251,9 +276,18 @@ with tab_dispatch:
         with c3:
             due_val = st.date_input("الاستحقاق", value=today, key="d_due")
 
+        man_name = man_num = man_rep = ""
         if idx is not None:
             ag = agents[idx]
             st.caption("رقم المكتب: " + ag["number"] + "   |   المندوب: " + (ag["rep"] or "-"))
+        else:
+            m1, m2, m3 = st.columns(3)
+            with m1:
+                man_name = st.text_input("اسم المكتب (يدوي)")
+            with m2:
+                man_num = st.text_input("رقم المكتب (يدوي)")
+            with m3:
+                man_rep = st.text_input("المندوب (يدوي)")
 
         st.write("الأصناف (الكمية والسعر تكتبها يدوياً، والإجمالي يتحسب):")
         base = pd.DataFrame({"الصنف": ["ريد"], "الكمية": [0], "السعر": [0]})
@@ -280,9 +314,9 @@ with tab_dispatch:
                 rows.append({"item": str(r["الصنف"]), "qty": float(r["الكمية"]), "price": float(r["السعر"])})
 
         now = now_iraq()
-        cur_name = agents[idx]["name"] if idx is not None else "—"
-        cur_num = agents[idx]["number"] if idx is not None else "—"
-        cur_rep = agents[idx]["rep"] if idx is not None else "—"
+        cur_name = agents[idx]["name"] if idx is not None else (man_name or "—")
+        cur_num = agents[idx]["number"] if idx is not None else (man_num or "—")
+        cur_rep = agents[idx]["rep"] if idx is not None else (man_rep or "—")
 
         st.subheader("معاينة الوصل")
         components.html(
@@ -292,8 +326,8 @@ with tab_dispatch:
         )
 
         if st.button("✅ اعتماد وحفظ الوصل", type="primary"):
-            if idx is None:
-                st.error("اختار المكتب أول.")
+            if cur_name == "—":
+                st.error("اختار المكتب أو اكتب اسمه أول.")
             elif not rows:
                 st.error("اكتب كمية صنف واحد على الأقل.")
             else:
