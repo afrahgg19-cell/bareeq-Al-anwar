@@ -370,59 +370,69 @@ def receipt_html(no, date_s, time_s, due_s, name, number, rep, rows,
 
     watermark = "<div class='wm'>معاينة</div>" if preview else ""
     script = ""
-    if autoprint:
-        script = "<script>window.onload=function(){setTimeout(function(){window.print()},700)}</script>"
     btn = ""
     if printable:
-        btn = "<div class='noprint'><button onclick='window.print()'>🖨️ طباعة الوصل</button></div>"
+        btn = ("<div class='noprint'>"
+               "<button onclick='pr(1)'>🖨️ طباعة وصل واحد</button> "
+               "<button onclick='pr(2)'>🖨️ طباعة نسختين على ورقة A4</button></div>")
+        script = ("<script>function pr(n){document.body.classList.toggle('dbl',n==2);window.print();}"
+                  "window.onafterprint=function(){document.body.classList.remove('dbl')};"
+                  + ("window.onload=function(){setTimeout(function(){pr(2)},700)};" if autoprint else "")
+                  + "</script>")
 
-    return """
+    head = """
 <html dir="rtl"><head><meta charset="utf-8">
 <link href="https://fonts.googleapis.com/css2?family=Aref+Ruqaa:wght@700&family=Cairo:wght@400;600;700&display=swap" rel="stylesheet">
 <style>
-:root{--red:#c1121f;--ink:#111;--tint:#f6dcde;--bd:#e0a0a6;--paper:#f3f3f3}
+@page{size:A4 portrait;margin:6mm}
+:root{--navy:#14213d;--gold:#c9a24a;--gold2:#f1d98a;--cream:#fbf7ec;--ink:#111}
 *{box-sizing:border-box}
 body{margin:0;font-family:'Cairo',Tahoma,sans-serif;color:var(--ink);background:#fff;-webkit-print-color-adjust:exact;print-color-adjust:exact}
-.sheet{position:relative;max-width:780px;margin:8px auto;padding:22px 26px;background:var(--paper);border:2px solid var(--red);border-radius:16px;overflow:hidden}
+.sheet{position:relative;width:100%;max-width:198mm;margin:4px auto;padding:10px 14px;border:2px double var(--gold);background:var(--cream);overflow:hidden;break-inside:avoid;page-break-inside:avoid}
 .sheet>*:not(.asia):not(.wm){position:relative}
-.asia{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%) rotate(-25deg);font:700 170px Arial,Helvetica,sans-serif;color:rgba(193,18,31,.07);pointer-events:none;white-space:nowrap}
-.wm{position:absolute;top:8px;left:14px;font-size:16px;color:#888;font-weight:700}
-.head{display:flex;align-items:center;justify-content:space-between}
-.box{text-align:center;min-width:120px;padding:8px 10px;font-size:14px;background:var(--tint);border:1px solid var(--bd);border-radius:10px}
-.box b{display:block;font-size:20px}
-.sp{width:120px}
+.asia{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%) rotate(-25deg);font:700 100px Arial,Helvetica,sans-serif;color:rgba(193,18,31,.08);pointer-events:none;white-space:nowrap}
+.wm{position:absolute;top:4px;left:8px;font-size:12px;color:#999;font-weight:700}
+.head{display:flex;align-items:center;justify-content:space-between;border-bottom:1.5px solid var(--gold);padding-bottom:4px}
 .brand{text-align:center;flex:1}
-.brand .orn{color:var(--red);letter-spacing:10px;font-size:16px}
-.brand .t{font-family:'Aref Ruqaa',serif;font-size:clamp(54px,11vw,92px);line-height:1.1;color:var(--red);white-space:nowrap}
-.brand .ln{height:2px;width:70%;margin:0 auto 4px;background:linear-gradient(90deg,transparent,var(--red),transparent)}
-.brand .s{font-size:12px;color:var(--red);letter-spacing:5px}
-.info{display:flex;gap:12px;margin:14px 0}
-.cust{flex:2;border:1px solid var(--bd);border-radius:10px;overflow:hidden}
-.cust div{display:flex;border-bottom:1px solid var(--bd)}
+.brand .orn{color:#000;letter-spacing:8px;font-size:11px;line-height:1.2}
+.brand .t{font-family:'Aref Ruqaa',serif;font-size:clamp(34px,7vw,48px);line-height:1.05;color:#000;white-space:nowrap}
+.brand .ln{height:1.5px;width:60%;margin:0 auto 2px;background:linear-gradient(90deg,transparent,#000,transparent)}
+.brand .s{font-size:9px;color:#000;letter-spacing:4px}
+.box{background:var(--navy);color:#fff;border-radius:6px;padding:4px 10px;text-align:center;min-width:84px;font-size:11px}
+.box b{display:block;font-size:14px;color:var(--gold2)}
+.sp{width:84px}
+.info{display:flex;gap:8px;margin:6px 0}
+.cust{flex:2;border:1px solid var(--gold);border-radius:6px;overflow:hidden}
+.cust div{display:flex;border-bottom:1px solid #e6dcc0}
 .cust div:last-child{border:0}
-.cust span{background:var(--tint);padding:6px 12px;width:105px;font-weight:600;font-size:13px}
-.cust em{font-style:normal;padding:6px 12px;font-weight:700;flex:1}
-.meta{flex:3;display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
-.meta div{border:1px solid var(--bd);border-radius:10px;text-align:center;overflow:hidden}
-.meta .h{background:var(--tint);font-size:12px;padding:4px;border:0;border-radius:0}
-.meta .v{padding:6px 2px;font-weight:700;font-size:15px;border:0;border-radius:0}
+.cust span{background:var(--navy);color:var(--gold2);padding:3px 8px;width:78px;font-weight:600;font-size:11px}
+.cust em{font-style:normal;padding:3px 8px;font-weight:700;flex:1;font-size:12px}
+.meta{flex:3;display:grid;grid-template-columns:repeat(4,1fr);gap:4px}
+.meta>div{border:1px solid var(--gold);border-radius:6px;text-align:center;overflow:hidden}
+.meta .h{background:var(--navy);color:var(--gold2);font-size:10px;padding:2px}
+.meta .v{padding:3px 2px;font-weight:700;font-size:12px}
 table{width:100%;border-collapse:collapse}
-th{background:var(--tint);padding:8px;font-size:14px;border:1px solid var(--bd)}
-td{padding:8px;text-align:center;font-size:15px;font-weight:600;border:1px solid #ecc3c7}
-td.item{text-align:right}
-.bottom{margin-top:14px;max-width:340px}
-.tot{border:1px solid var(--bd);border-radius:10px;overflow:hidden}
-.tot div{display:flex;justify-content:space-between;padding:6px 12px;border-bottom:1px solid var(--bd)}
+th{background:var(--navy);color:var(--gold2);padding:4px;font-size:11px}
+td{padding:4px;text-align:center;border-bottom:1px solid #e1d6b5;font-size:12px}
+td.item{text-align:right;font-weight:600}
+.bottom{display:flex;gap:10px;margin-top:6px;align-items:stretch}
+.tot{width:46%;border:1px solid var(--gold);border-radius:6px;overflow:hidden}
+.tot div{display:flex;justify-content:space-between;padding:2px 8px;border-bottom:1px solid #e6dcc0;font-size:11px}
 .tot div:last-child{border:0}
-.tot .rem{background:var(--tint);font-weight:700;font-size:17px}
-.sigs{display:flex;gap:14px;margin-top:6px}
-.sigs div{flex:1;text-align:center;font-size:13px}
-.sigs hr{border:0;border-top:1px dashed #444;margin:40px 8px 4px}
-.foot{text-align:center;margin-top:12px;color:var(--red);font-size:13px;letter-spacing:4px}
+.tot .rem{background:var(--navy);color:var(--gold2);font-weight:700;font-size:13px}
+.sigs{flex:1;display:flex;gap:6px;align-items:flex-end}
+.sigs div{flex:1;text-align:center;font-size:10px}
+.sigs hr{border:0;border-top:1px dashed #777;margin:26px 2px 3px}
+.foot{text-align:center;margin-top:4px;color:var(--gold);font-size:10px;letter-spacing:3px}
+.copy2{display:none}
+body.dbl .copy2{display:block}
+.cut{text-align:center;color:#888;font-size:10px;letter-spacing:2px;margin:6px 0 2px}
 .noprint{text-align:center;margin:10px}
-button{background:#333;color:#fff;border:0;border-radius:8px;padding:10px 28px;font-size:16px;cursor:pointer;font-family:inherit}
-@media print{.noprint{display:none} body{background:#fff} .sheet{margin:0}}
+button{background:var(--navy);color:var(--gold2);border:0;border-radius:8px;padding:8px 18px;font-size:14px;cursor:pointer;font-family:inherit;margin:2px}
+@media print{.noprint{display:none} body{background:#fff} .sheet{margin:0 auto}}
 </style></head><body>
+"""
+    sheet = """
 <div class="sheet"><div class="asia">Asiacell</div>{wm}
  <div class="head">
   <div class="box">وصل تجهيز<b>مبيعات</b></div>
@@ -445,7 +455,7 @@ button{background:#333;color:#fff;border:0;border-radius:8px;padding:10px 28px;f
    <div><div class="h">التاريخ</div><div class="v">{date}</div></div>
    <div><div class="h">الوقت</div><div class="v">{time}</div></div>
    <div><div class="h">الاستحقاق</div><div class="v">{due}</div></div>
-   <div style="grid-column:span 4"><div class="h">الرصيد الحالي</div><div class="v" style="font-size:20px">{debt}</div></div>
+   <div style="grid-column:span 4"><div class="h">الرصيد الحالي</div><div class="v" style="font-size:15px">{debt}</div></div>
   </div>
  </div>
  <table>
@@ -462,13 +472,14 @@ button{background:#333;color:#fff;border:0;border-radius:8px;padding:10px 28px;f
    <div><span>الدين السابق</span><b>{prev}</b></div>
    <div><span>الدين الكلي</span><b>{debt}</b></div>
   </div>
+  <div class="sigs"><div><hr>توقيع المستلم</div><div><hr>توقيع المجهّز</div><div><hr>توقيع مدير المبيعات</div></div>
  </div>
- <div class="sigs"><div><hr>توقيع المستلم</div><div><hr>توقيع المجهّز</div><div><hr>توقيع مدير المبيعات</div></div>
  <div class="foot">✦ شكراً لتعاملكم معنا ✦</div>
 </div>
-{btn}{script}
-</body></html>
-""".replace("{wm}", watermark).replace("{name}", _html.escape(name)).replace(
+"""
+    full = (head + sheet + "<div class='copy2'><div class='cut'>✂ - - - - - - - - - - - - - - - - - - - - - -</div>"
+            + sheet + "</div>{btn}{script}</body></html>")
+    return full.replace("{wm}", watermark).replace("{name}", _html.escape(name)).replace(
         "{number}", _html.escape(number)).replace("{rep}", _html.escape(rep)).replace(
         "{no}", str(no)).replace("{date}", date_s).replace("{time}", time_s).replace(
         "{due}", due_s).replace("{rows}", body_rows).replace("{subtotal}", n0(subtotal)).replace(
@@ -685,7 +696,7 @@ with tab_dispatch:
                              rec["number"], rec["rep"], rec["rows"], rec["prev_debt"],
                              rec["discount"], rec["paid"], printable=True, preview=False,
                              autoprint=auto, line_tax=rec.get("line_tax", 0)),
-                height=800, scrolling=True,
+                height=640, scrolling=True,
             )
             if st.button("➕ وصل جديد", type="primary", use_container_width=True):
                 st.session_state["form_v"] = int(kv) + 1
@@ -696,7 +707,7 @@ with tab_dispatch:
                 receipt_html(nxt, str(date_val), fmt_time(now_iraq()), str(due_val), cur_name,
                              cur_num, cur_rep, rows, prev_debt, discount, paid,
                              printable=False, preview=True, line_tax=line_tax),
-                height=760, scrolling=True,
+                height=560, scrolling=True,
             )
             if st.button("🖨️ طباعة وحفظ الوصل", type="primary", use_container_width=True):
                 if cur_name == "—":
@@ -934,7 +945,7 @@ with tab_receipts:
                          rec["number"], rec["rep"], rec["rows"], rec["prev_debt"],
                          rec["discount"], rec["paid"], printable=True, preview=bool(rec.get("cancelled")),
                          line_tax=rec.get("line_tax", 0)),
-            height=780, scrolling=True,
+            height=640, scrolling=True,
         )
 
 # ---------------- تبويب التقارير ----------------
