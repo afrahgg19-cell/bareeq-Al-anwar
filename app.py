@@ -99,7 +99,9 @@ def to_int(v):
 class SB:
     def __init__(self, url, key):
         self.base = url.rstrip("/") + "/rest/v1"
-        self.h = {"apikey": key, "Authorization": "Bearer " + key, "Content-Type": "application/json"}
+        self.h = {"apikey": key, "Content-Type": "application/json"}
+        if not key.startswith("sb_"):          # المفاتيح القديمة (JWT) تحتاج Bearer، الجديدة (sb_secret_...) لا
+            self.h["Authorization"] = "Bearer " + key
 
     @staticmethod
     def _check(r):
