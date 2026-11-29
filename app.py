@@ -120,7 +120,7 @@ def parse_agents(raw):
 
 # =====================  تصميم الوصل  =====================
 def receipt_html(no, date_s, time_s, due_s, name, number, rep, rows,
-                 prev_debt, discount, paid, printable, preview):
+                 prev_debt, discount, paid, printable, preview, autoprint=False):
     subtotal = sum(r["qty"] * r["price"] for r in rows)
     remaining = subtotal - discount - paid
     total_debt = prev_debt + remaining
@@ -132,6 +132,9 @@ def receipt_html(no, date_s, time_s, due_s, name, number, rep, rows,
         ).format(i, _html.escape(r["item"]), n0(r["qty"]), n0(r["price"]), n0(r["qty"] * r["price"]))
 
     watermark = "<div class='wm'>معاينة</div>" if preview else ""
+    script = ""
+    if autoprint:
+        script = "<script>window.onload=function(){setTimeout(function(){window.print()},700)}</script>"
     btn = ""
     if printable:
         btn = "<div class='noprint'><button onclick='window.print()'>🖨️ طباعة الوصل</button></div>"
@@ -143,7 +146,7 @@ def receipt_html(no, date_s, time_s, due_s, name, number, rep, rows,
 :root{--navy:#14213d;--gold:#c9a24a;--gold2:#f1d98a;--cream:#fbf7ec;--ink:#1d1d1d;}
 *{box-sizing:border-box}
 body{margin:0;font-family:'Cairo',Tahoma,sans-serif;color:var(--ink);background:#fff}
-.sheet{position:relative;width:780px;margin:8px auto;padding:22px 26px;border:3px double var(--gold);background:var(--cream)}
+.sheet{position:relative;width:auto;max-width:780px;margin:8px auto;padding:22px 26px;border:3px double var(--gold);background:var(--cream)}
 .wm{position:absolute;top:40%;left:25%;font-size:90px;color:rgba(20,33,61,.07);transform:rotate(-20deg);font-weight:700;pointer-events:none}
 .head{display:flex;align-items:center;justify-content:space-between;border-bottom:2px solid var(--gold);padding-bottom:10px}
 .brand{text-align:center;flex:1}
@@ -221,7 +224,7 @@ button{background:var(--navy);color:var(--gold2);border:0;border-radius:8px;padd
  </div>
  <div class="foot">✦ شكراً لتعاملكم معنا ✦</div>
 </div>
-{btn}
+{btn}{script}
 </body></html>
 """.replace("{wm}", watermark).replace("{name}", _html.escape(name)).replace(
         "{number}", _html.escape(number)).replace("{rep}", _html.escape(rep)).replace(
@@ -229,7 +232,7 @@ button{background:var(--navy);color:var(--gold2);border:0;border-radius:8px;padd
         "{due}", due_s).replace("{rows}", body_rows).replace("{subtotal}", n0(subtotal)).replace(
         "{discount}", n0(discount)).replace("{paid}", n0(paid)).replace(
         "{remaining}", n0(remaining)).replace("{prev}", n0(prev_debt)).replace(
-        "{debt}", n0(total_debt)).replace("{btn}", btn)
+        "{debt}", n0(total_debt)).replace("{btn}", btn).replace("{script}", script)
 
 
 # =====================  الواجهة  =====================
@@ -242,127 +245,139 @@ tab_dispatch, tab_store, tab_receipts, tab_reports = st.tabs(
 
 # ---------------- تبويب التجهيز ----------------
 with tab_dispatch:
-    up = st.file_uploader("ملف الوكلاء (يرفع مرة وحدة وينحفظ)", key="agents_up")
-    if up is not None:
-        sig = up.name + "|" + str(up.size)
-        if st.session_state.get("agents_sig") != sig:
-            try:
-                agents_new = parse_agents(up.getvalue())
-                if agents_new:
-                    store["agents"] = agents_new
-                    save_store(store)
-                    st.session_state["agents_sig"] = sig
-                    st.success("تم تحميل " + str(len(agents_new)) + " مكتب")
-                else:
-                    st.error("انقرأ الملف بس ما لكيت مكاتب. المطلوب: العمود A اسم المكتب، B الرقم، C المندوب.")
-            except Exception as e:
-                st.error("تعذر قراءة الملف: " + repr(e))
-
     agents = store["agents"]
-    if not agents:
-        st.warning("ما انحمل ملف الوكلاء. تكدر تكمل بإدخال المكتب يدوياً تحت.")
-    if True:
-        # اسم المكتب (لو مكرر نضيف الرقم)
-        seen = {}
-        for a in agents:
-            seen[a["name"]] = seen.get(a["name"], 0) + 1
-        labels = [a["name"] if seen[a["name"]] == 1 else a["name"] + " - " + a["number"] for a in agents]
+    with st.expander("ملف الوكلاء", expanded=not agents):
+        up = st.file_uploader("ارفع ملف الوكلاء (مرة وحدة وينحفظ)", key="agents_up")
+        if up is not None:
+            sig = up.name + "|" + str(up.size)
+            if st.session_state.get("agents_sig") != sig:
+                try:
+                    agents_new = parse_agents(up.getvalue())
+                    if agents_new:
+                        store["agents"] = agents_new
+                        save_store(store)
+                        st.session_state["agents_sig"] = sig
+                        st.success("تم تحميل " + str(len(agents_new)) + " مكتب")
+                        agents = agents_new
+                    else:
+                        st.error("انقرأ الملف بس ما لكيت مكاتب. المطلوب: A اسم المكتب، B الرقم، C المندوب.")
+                except Exception as e:
+                    st.error("تعذر قراءة الملف: " + repr(e))
+        if agents:
+            st.caption("عدد المكاتب المحفوظة: " + str(len(agents)))
 
-        nxt = store["last_no"] + 1
-        today = now_iraq().date()
+    seen = {}
+    for a_ in agents:
+        seen[a_["name"]] = seen.get(a_["name"], 0) + 1
+    labels = [a_["name"] if seen[a_["name"]] == 1 else a_["name"] + " - " + a_["number"] for a_ in agents]
 
-        c1, c2, c3 = st.columns([3, 1, 1])
-        with c1:
-            idx = st.selectbox("اسم المكتب (اكتب للبحث)", range(len(agents)),
-                               format_func=lambda i: labels[i], index=None,
-                               placeholder="ابحث عن المكتب...", key="office_sel")
-        with c2:
-            date_val = st.date_input("التاريخ", value=today, key="d_date")
-        with c3:
-            due_val = st.date_input("الاستحقاق", value=today, key="d_due")
+    kv = str(st.session_state.get("form_v", 0))
+    nxt = store["last_no"] + 1
+    today = now_iraq().date()
 
+    # الوصل يسار، التجهيز (الإدخال) يمين
+    col_receipt, col_form = st.columns([3, 2], gap="large")
+
+    # ---------- اليمين: التجهيز ----------
+    with col_form:
+        st.subheader("التجهيز")
+        idx = st.selectbox("اسم المكتب (اكتب للبحث)", range(len(agents)),
+                           format_func=lambda i: labels[i], index=None,
+                           placeholder="ابحث عن المكتب...", key="office_sel" + kv)
         man_name = man_num = man_rep = ""
         if idx is not None:
             ag = agents[idx]
             st.caption("رقم المكتب: " + ag["number"] + "   |   المندوب: " + (ag["rep"] or "-"))
         else:
-            m1, m2, m3 = st.columns(3)
-            with m1:
-                man_name = st.text_input("اسم المكتب (يدوي)")
+            if not agents:
+                st.warning("ما انحمل ملف الوكلاء، اكتب المكتب يدوياً.")
+            man_name = st.text_input("اسم المكتب (يدوي)", key="mn" + kv)
+            m2, m3 = st.columns(2)
             with m2:
-                man_num = st.text_input("رقم المكتب (يدوي)")
+                man_num = st.text_input("رقم المكتب (يدوي)", key="mm" + kv)
             with m3:
-                man_rep = st.text_input("المندوب (يدوي)")
+                man_rep = st.text_input("المندوب (يدوي)", key="mr" + kv)
 
-        st.write("الأصناف (الكمية والسعر تكتبها يدوياً، والإجمالي يتحسب):")
+        d1, d2 = st.columns(2)
+        with d1:
+            date_val = st.date_input("التاريخ", value=today, key="d_date" + kv)
+        with d2:
+            due_val = st.date_input("الاستحقاق", value=today, key="d_due" + kv)
+
+        st.write("الأصناف (الكمية والسعر يدوي، والإجمالي يتحسب):")
         base = pd.DataFrame({"الصنف": ["ريد"], "الكمية": [0], "السعر": [0]})
         edited = st.data_editor(
-            base, num_rows="dynamic", use_container_width=True, key="items_ed",
+            base, num_rows="dynamic", use_container_width=True, key="items_ed" + kv,
             column_config={
                 "الصنف": st.column_config.SelectboxColumn("الصنف", options=ITEMS, required=True),
                 "الكمية": st.column_config.NumberColumn("الكمية", min_value=0, step=1, format="%d"),
                 "السعر": st.column_config.NumberColumn("السعر", min_value=0, step=250, format="%d"),
             },
         )
-
         k1, k2, k3 = st.columns(3)
         with k1:
-            prev_debt = st.number_input("الدين السابق", min_value=0, value=0, step=1000)
+            prev_debt = st.number_input("الدين السابق", min_value=0, value=0, step=1000, key="pd" + kv)
         with k2:
-            discount = st.number_input("الخصم", min_value=0, value=0, step=1000)
+            discount = st.number_input("الخصم", min_value=0, value=0, step=1000, key="ds" + kv)
         with k3:
-            paid = st.number_input("المدفوع", min_value=0, value=0, step=1000)
+            paid = st.number_input("المدفوع", min_value=0, value=0, step=1000, key="pa" + kv)
 
-        rows = []
-        for _, r in edited.iterrows():
-            if pd.notna(r["الصنف"]) and pd.notna(r["الكمية"]) and pd.notna(r["السعر"]) and r["الكمية"] > 0:
-                rows.append({"item": str(r["الصنف"]), "qty": float(r["الكمية"]), "price": float(r["السعر"])})
+    rows = []
+    for _, r in edited.iterrows():
+        if pd.notna(r["الصنف"]) and pd.notna(r["الكمية"]) and pd.notna(r["السعر"]) and r["الكمية"] > 0:
+            rows.append({"item": str(r["الصنف"]), "qty": float(r["الكمية"]), "price": float(r["السعر"])})
 
-        now = now_iraq()
-        cur_name = agents[idx]["name"] if idx is not None else (man_name or "—")
-        cur_num = agents[idx]["number"] if idx is not None else (man_num or "—")
-        cur_rep = agents[idx]["rep"] if idx is not None else (man_rep or "—")
+    cur_name = agents[idx]["name"] if idx is not None else (man_name or "—")
+    cur_num = agents[idx]["number"] if idx is not None else (man_num or "—")
+    cur_rep = agents[idx]["rep"] if idx is not None else (man_rep or "—")
 
-        st.subheader("معاينة الوصل")
-        components.html(
-            receipt_html(nxt, str(date_val), fmt_time(now), str(due_val), cur_name, cur_num, cur_rep,
-                         rows, prev_debt, discount, paid, printable=False, preview=True),
-            height=720, scrolling=True,
-        )
+    # ---------- اليسار: الوصل ----------
+    with col_receipt:
+        fn = st.session_state.get("final_no")
+        rec = next((r for r in store["receipts"] if r["no"] == fn), None) if fn else None
 
-        if st.button("✅ اعتماد وحفظ الوصل", type="primary"):
-            if cur_name == "—":
-                st.error("اختار المكتب أو اكتب اسمه أول.")
-            elif not rows:
-                st.error("اكتب كمية صنف واحد على الأقل.")
-            else:
-                store = load_store()
-                store["last_no"] += 1
-                no = store["last_no"]
-                t = now_iraq()
-                rec = {
-                    "no": no, "date": str(date_val), "time": fmt_time(t), "due": str(due_val),
-                    "name": cur_name, "number": cur_num, "rep": cur_rep, "rows": rows,
-                    "prev_debt": prev_debt, "discount": discount, "paid": paid,
-                    "total": sum(r["qty"] * r["price"] for r in rows), "cancelled": False,
-                }
-                store["receipts"].append(rec)
-                if not save_store(store):
-                    st.warning("ما كدرت أحفظ على السيرفر، الوصل يبقى للجلسة الحالية بس.")
-                st.session_state["final_no"] = no
+        if rec:
+            st.success("تم حفظ الوصل رقم " + str(fn) + " بتبويب الوصولات")
+            auto = st.session_state.pop("autoprint_no", None) == fn
+            components.html(
+                receipt_html(rec["no"], rec["date"], rec["time"], rec["due"], rec["name"],
+                             rec["number"], rec["rep"], rec["rows"], rec["prev_debt"],
+                             rec["discount"], rec["paid"], printable=True, preview=False,
+                             autoprint=auto),
+                height=800, scrolling=True,
+            )
+            if st.button("➕ وصل جديد", type="primary", use_container_width=True):
+                st.session_state["form_v"] = int(kv) + 1
+                st.session_state.pop("final_no", None)
                 st.rerun()
-
-        if st.session_state.get("final_no"):
-            fn = st.session_state["final_no"]
-            rec = next((r for r in store["receipts"] if r["no"] == fn), None)
-            if rec:
-                st.success("تم حفظ الوصل رقم " + str(fn))
-                components.html(
-                    receipt_html(rec["no"], rec["date"], rec["time"], rec["due"], rec["name"],
-                                 rec["number"], rec["rep"], rec["rows"], rec["prev_debt"],
-                                 rec["discount"], rec["paid"], printable=True, preview=False),
-                    height=780, scrolling=True,
-                )
+        else:
+            components.html(
+                receipt_html(nxt, str(date_val), fmt_time(now_iraq()), str(due_val), cur_name,
+                             cur_num, cur_rep, rows, prev_debt, discount, paid,
+                             printable=False, preview=True),
+                height=760, scrolling=True,
+            )
+            if st.button("🖨️ طباعة وحفظ الوصل", type="primary", use_container_width=True):
+                if cur_name == "—":
+                    st.error("اختار المكتب أو اكتب اسمه أول.")
+                elif not rows:
+                    st.error("اكتب كمية صنف واحد على الأقل.")
+                else:
+                    store = load_store()
+                    store["last_no"] += 1
+                    no = store["last_no"]
+                    t = now_iraq()
+                    store["receipts"].append({
+                        "no": no, "date": str(date_val), "time": fmt_time(t), "due": str(due_val),
+                        "name": cur_name, "number": cur_num, "rep": cur_rep, "rows": rows,
+                        "prev_debt": prev_debt, "discount": discount, "paid": paid,
+                        "total": sum(r["qty"] * r["price"] for r in rows), "cancelled": False,
+                    })
+                    if not save_store(store):
+                        st.warning("ما كدرت أحفظ على السيرفر، الوصل يبقى للجلسة الحالية بس.")
+                    st.session_state["final_no"] = no
+                    st.session_state["autoprint_no"] = no
+                    st.rerun()
 
 # ---------------- تبويب المخزن ----------------
 with tab_store:
