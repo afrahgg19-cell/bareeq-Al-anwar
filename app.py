@@ -89,9 +89,9 @@ def _read_table(raw):
     # يتعرف على نوع الملف الحقيقي (xlsx / xls / html / csv) بغض النظر عن امتداده
     head = raw[:2048]
     if head[:4] == b"PK\x03\x04":
-        return pd.read_excel(BytesIO(raw), dtype=str, engine="openpyxl")
+        return pd.read_excel(BytesIO(raw), dtype=str, engine="openpyxl", usecols=[0, 1, 2])
     if head[:8] == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
-        return pd.read_excel(BytesIO(raw), dtype=str, engine="xlrd")
+        return pd.read_excel(BytesIO(raw), dtype=str, engine="xlrd", usecols=[0, 1, 2])
     text = _decode_text(raw)
     low = head.lower()
     if b"<html" in low or b"<table" in low or b"<!doctype" in low:
@@ -102,18 +102,20 @@ def _read_table(raw):
     return pd.read_csv(StringIO(text), sep=sep, dtype=str)
 
 
-def read_agents(uploaded):
-    df = _read_table(uploaded.getvalue())
-    out = []
-    for _, r in df.iterrows():
-        office = str(r.iloc[0]).strip() if pd.notna(r.iloc[0]) else ""
-        number = str(r.iloc[1]).strip() if df.shape[1] > 1 and pd.notna(r.iloc[1]) else ""
-        rep = str(r.iloc[2]).strip() if df.shape[1] > 2 and pd.notna(r.iloc[2]) else ""
-        if number.endswith(".0"):
-            number = number[:-2]
-        if office and office.lower() != "nan" and number and number.lower() != "nan":
-            out.append({"name": office, "number": number, "rep": rep})
-    return out
+@st.cache_data(show_spinner="جاري قراءة ملف الوكلاء (مرة وحدة بس)...", max_entries=2)
+def parse_agents(raw):
+    df = _read_table(raw)
+    cols = df.shape[1]
+    name = df.iloc[:, 0].fillna("").astype(str).str.strip()
+    num = (df.iloc[:, 1].fillna("").astype(str).str.strip() if cols > 1 else pd.Series([""] * len(df)))
+    rep = (df.iloc[:, 2].fillna("").astype(str).str.strip() if cols > 2 else pd.Series([""] * len(df)))
+    num = num.str.replace(r"\.0$", "", regex=True)
+    out = pd.DataFrame({"name": name, "number": num, "rep": rep})
+    bad = {"", "nan", "none"}
+    out = out[~out["name"].str.lower().isin(bad) & ~out["number"].str.lower().isin(bad)]
+    out = out.drop_duplicates(subset="number")
+    out["rep"] = out["rep"].where(~out["rep"].str.lower().isin(bad), "")
+    return out.to_dict("records")
 
 
 # =====================  تصميم الوصل  =====================
@@ -242,16 +244,19 @@ tab_dispatch, tab_store, tab_receipts, tab_reports = st.tabs(
 with tab_dispatch:
     up = st.file_uploader("ملف الوكلاء (يرفع مرة وحدة وينحفظ)", key="agents_up")
     if up is not None:
-        try:
-            agents_new = read_agents(up)
-            if agents_new:
-                store["agents"] = agents_new
-                save_store(store)
-                st.success("تم تحميل " + str(len(agents_new)) + " مكتب")
-            else:
-                st.error("انقرأ الملف بس ما لكيت مكاتب. المطلوب: العمود A اسم المكتب، B الرقم، C المندوب.")
-        except Exception as e:
-            st.error("تعذر قراءة الملف: " + repr(e))
+        sig = up.name + "|" + str(up.size)
+        if st.session_state.get("agents_sig") != sig:
+            try:
+                agents_new = parse_agents(up.getvalue())
+                if agents_new:
+                    store["agents"] = agents_new
+                    save_store(store)
+                    st.session_state["agents_sig"] = sig
+                    st.success("تم تحميل " + str(len(agents_new)) + " مكتب")
+                else:
+                    st.error("انقرأ الملف بس ما لكيت مكاتب. المطلوب: العمود A اسم المكتب، B الرقم، C المندوب.")
+            except Exception as e:
+                st.error("تعذر قراءة الملف: " + repr(e))
 
     agents = store["agents"]
     if not agents:
