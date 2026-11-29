@@ -377,23 +377,22 @@ def receipt_html(no, date_s, time_s, due_s, name, number, rep, rows,
 <html dir="rtl"><head><meta charset="utf-8">
 <link href="https://fonts.googleapis.com/css2?family=Aref+Ruqaa:wght@700&family=Cairo:wght@400;600;700&display=swap" rel="stylesheet">
 <style>
-:root{--navy:#14213d;--gold:#c9a24a;--gold2:#f1d98a;--cream:#fbf7ec;--ink:#1d1d1d;}
+:root{--navy:#e0e0e0;--gold:#b8b8b8;--gold2:#2b2b2b;--cream:#f3f3f3;--ink:#1d1d1d;--red:#c1121f;}
 *{box-sizing:border-box}
 body{margin:0;font-family:'Cairo',Tahoma,sans-serif;color:var(--ink);background:#fff}
-.sheet{position:relative;width:auto;max-width:780px;margin:8px auto;padding:22px 26px;border:3px double var(--gold);background:var(--cream)}
-.wm{position:absolute;top:40%;left:25%;font-size:90px;color:rgba(20,33,61,.07);transform:rotate(-20deg);font-weight:700;pointer-events:none}
+.sheet{position:relative;width:auto;max-width:780px;margin:8px auto;padding:22px 26px;border:3px double var(--gold);background:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='380' height='230'><text x='190' y='115' text-anchor='middle' dominant-baseline='middle' transform='rotate(-25 190 115)' font-family='Arial,Helvetica,sans-serif' font-weight='700' font-size='58' fill='%23c1121f' fill-opacity='0.06'>Asiacell</text></svg>") center/380px 230px repeat, var(--cream);-webkit-print-color-adjust:exact;print-color-adjust:exact}
+.wm{position:absolute;top:40%;left:25%;font-size:90px;color:rgba(0,0,0,.05);transform:rotate(-20deg);font-weight:700;pointer-events:none}
 .head{display:flex;align-items:center;justify-content:space-between;border-bottom:2px solid var(--gold);padding-bottom:10px}
 .brand{text-align:center;flex:1}
-.brand .t{font-family:'Aref Ruqaa',serif;font-size:50px;line-height:1.1;
- background:linear-gradient(90deg,#9c7a22,#f1d98a,#9c7a22);-webkit-background-clip:text;background-clip:text;color:transparent;
- text-shadow:0 0 1px rgba(0,0,0,.15)}
-.brand .orn{color:var(--gold);letter-spacing:8px;font-size:15px}
-.brand .s{font-size:12px;color:#555;letter-spacing:3px}
+.brand .t{font-family:'Aref Ruqaa',serif;font-size:72px;line-height:1.15;color:var(--red)}
+.brand .orn{color:var(--red);letter-spacing:10px;font-size:16px}
+.brand .ln{height:2px;width:70%;margin:2px auto 4px;background:linear-gradient(90deg,transparent,var(--red),transparent)}
+.brand .s{font-size:12px;color:var(--red);letter-spacing:5px}
 .box{background:var(--navy);color:#fff;border-radius:8px;padding:10px 18px;text-align:center;min-width:140px}
 .box b{display:block;font-size:20px;color:var(--gold2)}
 .info{display:flex;gap:12px;margin:14px 0}
 .cust{flex:2;border:1.5px solid var(--gold);border-radius:8px;overflow:hidden}
-.cust div{display:flex;border-bottom:1px solid #e6dcc0}
+.cust div{display:flex;border-bottom:1px solid #d2d2d2}
 .cust div:last-child{border:0}
 .cust span{background:var(--navy);color:var(--gold2);padding:6px 12px;width:100px;font-weight:600;font-size:14px}
 .cust em{font-style:normal;padding:6px 12px;font-weight:600;flex:1}
@@ -403,26 +402,27 @@ body{margin:0;font-family:'Cairo',Tahoma,sans-serif;color:var(--ink);background:
 .meta .v{padding:6px 2px;font-weight:700;font-size:15px}
 table{width:100%;border-collapse:collapse;margin-top:6px}
 th{background:var(--navy);color:var(--gold2);padding:8px;font-size:14px}
-td{padding:8px;text-align:center;border-bottom:1px solid #e1d6b5;font-size:15px}
+td{padding:8px;text-align:center;border-bottom:1px solid #d2d2d2;font-size:15px}
 td.item{text-align:right;font-weight:600}
 .bottom{display:flex;gap:16px;margin-top:16px;align-items:flex-start}
 .tot{flex:1;border:1.5px solid var(--gold);border-radius:8px;overflow:hidden}
-.tot div{display:flex;justify-content:space-between;padding:7px 12px;border-bottom:1px solid #e6dcc0}
+.tot div{display:flex;justify-content:space-between;padding:7px 12px;border-bottom:1px solid #d2d2d2}
 .tot div:last-child{border:0}
 .tot .rem{background:var(--navy);color:var(--gold2);font-weight:700;font-size:17px}
 .sign{flex:1;text-align:center;padding-top:10px;color:#444}
 .sign hr{border:0;border-top:1px dashed #888;margin:40px 30px 4px}
-.foot{text-align:center;margin-top:14px;color:var(--gold);font-size:13px;letter-spacing:4px}
+.foot{text-align:center;margin-top:14px;color:var(--red);font-size:13px;letter-spacing:4px}
 .noprint{text-align:center;margin:10px}
-button{background:var(--navy);color:var(--gold2);border:0;border-radius:8px;padding:10px 28px;font-size:16px;cursor:pointer;font-family:inherit}
+button{background:#333;color:#fff;border:0;border-radius:8px;padding:10px 28px;font-size:16px;cursor:pointer;font-family:inherit}
 @media print{.noprint{display:none} body{background:#fff} .sheet{margin:0}}
 </style></head><body>
 <div class="sheet">{wm}
  <div class="head">
   <div class="box">وصل تجهيز<b>مبيعات</b></div>
   <div class="brand">
-   <div class="orn">✦ ✧ ✦</div>
+   <div class="orn">❖ ✦ ❖</div>
    <div class="t">بريق الأنوار</div>
+   <div class="ln"></div>
    <div class="s">BAREEQ AL-ANWAR</div>
   </div>
   <div style="width:140px"></div>
@@ -564,8 +564,15 @@ except Exception as e:
     st.info("تأكد من SUPABASE_URL و SUPABASE_KEY بالـ Secrets، ومن تشغيل ملف supabase_setup.sql.")
     st.stop()
 
+if USE_DB and SB_KEY.startswith("sb_publishable_"):
+    st.error("المفتاح اللي حاطه بالـ Secrets هو المفتاح العام (Publishable) وما يكدر يكتب بالقاعدة. "
+             "ارجع لـ Supabase ← Project Settings ← API Keys وانسخ مفتاح Secret (يبدأ بـ sb_secret_) "
+             "أو service_role من Legacy API keys.")
+    st.stop()
+
 if USE_DB:
-    st.caption("✅ متصل بقاعدة البيانات")
+    _kind = "secret" if SB_KEY.startswith("sb_secret_") else ("legacy" if SB_KEY.startswith("eyJ") else "؟")
+    st.caption("✅ متصل بقاعدة البيانات (نوع المفتاح: " + _kind + ")")
 else:
     st.warning("⚠️ قاعدة البيانات مو مربوطة: البيانات تنحفظ مؤقتاً بملف محلي وتضيع عند إعادة التشغيل. "
                "أضف SUPABASE_URL و SUPABASE_KEY بالـ Secrets.")
