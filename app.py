@@ -262,6 +262,24 @@ def set_receipt_cancelled(no, flag):
     load_receipts.clear()
 
 
+def update_receipt(no, rec, old_tax=0):
+    # تعديل وصل محفوظ (الرقم والوقت والإلغاء ما يتغيرون)
+    if USE_DB:
+        row = {"date": rec["date"], "due": rec["due"], "name": rec["name"], "number": rec["number"],
+               "rep": rec["rep"], "items": rec["rows"], "prev_debt": rec["prev_debt"],
+               "discount": rec["discount"], "paid": rec["paid"], "total": rec["total"]}
+        if rec.get("line_tax") or old_tax:
+            row["line_tax"] = rec.get("line_tax", 0)
+        _sb().update("receipts", "no", no, row)
+    else:
+        d = _local_load()
+        for r in d["receipts"]:
+            if r["no"] == no:
+                r.update(rec)
+        _local_save(d)
+    load_receipts.clear()
+
+
 # ---- حركات المخزن (استلام / مسترجع) ----
 @st.cache_data(ttl=30, show_spinner=False)
 def load_movements():
@@ -490,6 +508,36 @@ button{background:var(--navy);color:var(--gold2);border:0;border-radius:8px;padd
 
 
 
+
+
+def receipts_table(shown):
+    # جدول الوصولات: عدد الخطوط المجهّزة لكل صنف. الوصل الملغي يطلع بالسالب. الصف الأول = المجموع الصافي
+    cols = list(ITEMS)
+    for r in shown:
+        for row in r["rows"]:
+            if row["item"] not in cols:
+                cols.append(row["item"])
+    cols = [c for c in cols if any(row["item"] == c for r in shown for row in r["rows"])]
+    data = []
+    for r in reversed(shown):
+        sg = -1 if r.get("cancelled") else 1
+        cnt = {c: 0.0 for c in cols}
+        for row in r["rows"]:
+            cnt[row["item"]] += row["qty"]
+        d = {"رقم الوصل": str(r["no"]), "التاريخ": r["date"], "المكتب": r["name"],
+             "الحالة": "ملغي" if r.get("cancelled") else ""}
+        for c in cols:
+            d[c] = cnt[c] * sg
+        d["إجمالي الخطوط"] = sum(cnt.values()) * sg
+        d["المبلغ"] = float(r["total"]) * sg
+        data.append(d)
+    df = pd.DataFrame(data)
+    num_cols = cols + ["إجمالي الخطوط", "المبلغ"]
+    tot = {"رقم الوصل": "المجموع الصافي", "التاريخ": "", "المكتب": "", "الحالة": ""}
+    for c in num_cols:
+        tot[c] = float(df[c].sum())
+    df = pd.concat([pd.DataFrame([tot]), df], ignore_index=True)
+    return df, num_cols
 
 # =====================  حسابات المخزن  =====================
 def stock_report(settings, receipts, movements, start, end):
@@ -935,11 +983,28 @@ with tab_receipts:
     if not receipts:
         st.info("ما كو وصولات محفوظة بعد.")
     else:
-        df = pd.DataFrame([{
-            "رقم الوصل": r["no"], "التاريخ": r["date"], "المكتب": r["name"],
-            "الإجمالي": r["total"], "ملغي": "نعم" if r.get("cancelled") else "",
-        } for r in reversed(receipts)])
-        st.dataframe(df, use_container_width=True, hide_index=True)
+        f_mode = st.radio("عرض الوصولات", ["الكل", "اليوم", "هذا الشهر"], horizontal=True, key="rc_filter")
+        t_today = str(now_iraq().date())
+        shown = [r for r in receipts
+                 if f_mode == "الكل" or (f_mode == "اليوم" and str(r["date"]) == t_today)
+                 or (f_mode == "هذا الشهر" and str(r["date"])[:7] == t_today[:7])]
+        if not shown:
+            st.info("ما كو وصولات بهالفترة.")
+        else:
+            tdf, tnum = receipts_table(shown)
+            show_df = tdf.copy()
+            show_df[tnum] = show_df[tnum].where(show_df[tnum] != 0)      # الأصفار تطلع فارغة
+            st.dataframe(
+                show_df, use_container_width=True, hide_index=True,
+                column_config={c: st.column_config.NumberColumn(c, format="%d") for c in tnum},
+            )
+            st.caption("الوصل الملغي يطلع بالسالب، والصف الأول هو المجموع الصافي.")
+            xb = BytesIO()
+            tdf.to_excel(xb, index=False)
+            st.download_button("⬇️ تحميل جدول الوصولات (إكسل)", data=xb.getvalue(),
+                               file_name="الوصولات_" + t_today + ".xlsx",
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
         pick = st.selectbox("اختار وصل", [r["no"] for r in reversed(receipts)])
         rec = next(r for r in receipts if r["no"] == pick)
         if rec.get("cancelled"):
@@ -951,6 +1016,77 @@ with tab_receipts:
             if st.button("🚫 إلغاء الوصل (يرجّع الخطوط للمخزن)"):
                 set_receipt_cancelled(pick, True)
                 st.rerun()
+
+            # ---- تعديل الوصل ----
+            ev2 = str(st.session_state.get("rcpt_edit_v", 0))
+            with st.expander("✏️ تعديل هذا الوصل"):
+                k_ = str(pick) + "_" + ev2
+                e_pick = st.selectbox("غيّر المكتب من القائمة (اختياري)", range(len(agents)),
+                                      format_func=lambda i: labels[i], index=None,
+                                      placeholder="اتركه فارغ إذا ما تريد تغيير المكتب", key="e_off" + k_)
+                ec1, ec2, ec3 = st.columns(3)
+                with ec1:
+                    e_name = st.text_input("اسم المكتب", value=rec["name"], key="e_nm" + k_)
+                with ec2:
+                    e_num = st.text_input("رقم المكتب", value=rec["number"], key="e_nu" + k_)
+                with ec3:
+                    e_rep = st.text_input("المندوب", value=rec["rep"], key="e_rp" + k_)
+                try:
+                    d_date0 = date.fromisoformat(str(rec["date"]))
+                    d_due0 = date.fromisoformat(str(rec["due"]))
+                except Exception:
+                    d_date0 = d_due0 = now_iraq().date()
+                ed1, ed2 = st.columns(2)
+                with ed1:
+                    e_date = st.date_input("التاريخ", value=d_date0, key="e_dt" + k_)
+                with ed2:
+                    e_due = st.date_input("الاستحقاق", value=d_due0, key="e_du" + k_)
+                item_opts = list(ITEMS) + [r_["item"] for r_ in rec["rows"] if r_["item"] not in ITEMS]
+                e_items = st.data_editor(
+                    pd.DataFrame({"الصنف": [r_["item"] for r_ in rec["rows"]],
+                                  "الكمية": [r_["qty"] for r_ in rec["rows"]],
+                                  "السعر": [r_["price"] for r_ in rec["rows"]]}),
+                    num_rows="dynamic", use_container_width=True, key="e_it" + k_,
+                    column_config={
+                        "الصنف": st.column_config.SelectboxColumn("الصنف", options=item_opts, required=True),
+                        "الكمية": st.column_config.NumberColumn("الكمية", min_value=0, step=1, format="%d"),
+                        "السعر": st.column_config.NumberColumn("السعر", min_value=0, step=250, format="%d"),
+                    },
+                )
+                en1, en2, en3, en4 = st.columns(4)
+                with en1:
+                    e_prev = st.number_input("الدين السابق", min_value=0, value=int(rec["prev_debt"]), step=1000, key="e_pd" + k_)
+                with en2:
+                    e_disc = st.number_input("الخصم", min_value=0, value=int(rec["discount"]), step=1000, key="e_ds" + k_)
+                with en3:
+                    e_paid = st.number_input("المدفوع", min_value=0, value=int(rec["paid"]), step=1000, key="e_pa" + k_)
+                with en4:
+                    e_tax = st.number_input("ضريبة خطوط", min_value=0, value=int(rec.get("line_tax", 0)), step=1000, key="e_tx" + k_)
+                if st.button("💾 حفظ التعديل", type="primary", key="e_save" + k_):
+                    e_rows = []
+                    for _, r_ in e_items.iterrows():
+                        q_ = float(r_["الكمية"]) if pd.notna(r_["الكمية"]) else 0.0
+                        p_ = float(r_["السعر"]) if pd.notna(r_["السعر"]) else 0.0
+                        if pd.notna(r_["الصنف"]) and q_ > 0:
+                            e_rows.append({"item": str(r_["الصنف"]), "qty": q_, "price": p_})
+                    if not e_rows:
+                        st.error("لازم يبقى صنف واحد على الأقل بكمية أكبر من 0.")
+                    else:
+                        if e_pick is not None:
+                            e_name, e_num, e_rep = agents[e_pick]["name"], agents[e_pick]["number"], agents[e_pick]["rep"]
+                        new_rec = {
+                            "date": str(e_date), "due": str(e_due), "name": e_name, "number": e_num,
+                            "rep": e_rep, "rows": e_rows, "prev_debt": e_prev, "discount": e_disc,
+                            "paid": e_paid, "line_tax": e_tax,
+                            "total": sum(x["qty"] * x["price"] for x in e_rows) + e_tax,
+                        }
+                        try:
+                            update_receipt(pick, new_rec, old_tax=rec.get("line_tax", 0))
+                            st.session_state["rcpt_edit_v"] = int(ev2) + 1
+                            st.rerun()
+                        except Exception as e:
+                            st.error("ما انحفظ التعديل: " + str(e))
+
         components.html(
             receipt_html(rec["no"], rec["date"], rec["time"], rec["due"], rec["name"],
                          rec["number"], rec["rep"], rec["rows"], rec["prev_debt"],
