@@ -689,7 +689,7 @@ with tab_dispatch:
     with col_receipt:
         rec = st.session_state.get("final_rec")
         if rec:
-            st.success("تم حفظ الوصل رقم " + str(rec["no"]) + " (وانخصم من المخزن تلقائياً)")
+            st.success("تم حفظ الوصل رقم " + str(rec["no"]) + " (وانخصم من المخزن تلقائياً). تكدر تطبعه من الأزرار تحته.")
             auto = st.session_state.pop("autoprint", False)
             components.html(
                 receipt_html(rec["no"], rec["date"], rec["time"], rec["due"], rec["name"],
@@ -709,7 +709,12 @@ with tab_dispatch:
                              printable=False, preview=True, line_tax=line_tax),
                 height=560, scrolling=True,
             )
-            if st.button("🖨️ طباعة وحفظ الوصل", type="primary", use_container_width=True):
+            b_save, b_print = st.columns(2)
+            with b_save:
+                do_save = st.button("💾 حفظ فقط", use_container_width=True)
+            with b_print:
+                do_print = st.button("🖨️ حفظ وطباعة", type="primary", use_container_width=True)
+            if do_save or do_print:
                 if cur_name == "—":
                     st.error("اختار المكتب أو اكتب اسمه أول.")
                 elif not rows:
@@ -724,7 +729,7 @@ with tab_dispatch:
                     try:
                         new_rec["no"] = add_receipt(new_rec)
                         st.session_state["final_rec"] = new_rec
-                        st.session_state["autoprint"] = True
+                        st.session_state["autoprint"] = bool(do_print)
                         st.rerun()
                     except Exception as e:
                         st.error("ما كدرت أحفظ الوصل: " + str(e))
