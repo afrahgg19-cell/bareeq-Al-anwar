@@ -679,17 +679,22 @@ with tab_dispatch:
 
     rows = []
     for _, r in edited.iterrows():
-        if pd.notna(r["الصنف"]) and pd.notna(r["الكمية"]) and pd.notna(r["السعر"]) and r["الكمية"] > 0:
-            rows.append({"item": str(r["الصنف"]), "qty": float(r["الكمية"]), "price": float(r["السعر"])})
+        qty_ = float(r["الكمية"]) if pd.notna(r["الكمية"]) else 0.0
+        price_ = float(r["السعر"]) if pd.notna(r["السعر"]) else 0.0
+        if pd.notna(r["الصنف"]) and qty_ > 0:
+            rows.append({"item": str(r["الصنف"]), "qty": qty_, "price": price_})
 
     cur_name = agents[idx]["name"] if idx is not None else (man_name or "—")
     cur_num = agents[idx]["number"] if idx is not None else (man_num or "—")
     cur_rep = agents[idx]["rep"] if idx is not None else (man_rep or "—")
 
+    if st.session_state.get("final_rec") and (idx is not None or rows or man_name):
+        st.session_state.pop("final_rec", None)      # بدأت وصل جديد: نخفي الوصل المحفوظ تلقائياً
+
     with col_receipt:
         rec = st.session_state.get("final_rec")
         if rec:
-            st.success("تم حفظ الوصل رقم " + str(rec["no"]) + " (وانخصم من المخزن تلقائياً). تكدر تطبعه من الأزرار تحته.")
+            st.success("تم حفظ الوصل رقم " + str(rec["no"]) + " (وانخصم من المخزن تلقائياً). تكدر تطبعه من الأزرار تحته، والحقول صارت فارغة لوصل جديد.")
             auto = st.session_state.pop("autoprint", False)
             components.html(
                 receipt_html(rec["no"], rec["date"], rec["time"], rec["due"], rec["name"],
@@ -730,6 +735,7 @@ with tab_dispatch:
                         new_rec["no"] = add_receipt(new_rec)
                         st.session_state["final_rec"] = new_rec
                         st.session_state["autoprint"] = bool(do_print)
+                        st.session_state["form_v"] = int(kv) + 1      # يفرّغ كل الحقول للوصل الجاي
                         st.rerun()
                     except Exception as e:
                         st.error("ما كدرت أحفظ الوصل: " + str(e))
