@@ -43,19 +43,21 @@ MONTHS_AR = ["كانون الثاني", "شباط", "آذار", "نيسان", "�
 IRAQ = timezone(timedelta(hours=3))
 KIND_LBL = {"in": "استلام", "ret": "مسترجع"}
 KIND_REV = {v: k for k, v in KIND_LBL.items()}
-TABB_OPTS = ["بدون", "10", "15"]
+TABB_OPTS = ["بدون", "10", "12", "15"]
+# التبب المسموح لكل صنف (الباقي: بدون فقط)
+TABB_ALLOWED = {"ريد": ["بدون", "15"], "يوز": ["بدون", "15"], "نت فارغ": ["بدون", "10", "12"]}
 ENTRY_LBL = {"pay": "دفعة مستلمة", "disc": "خصم", "open": "رصيد سابق"}
 ENTRY_REV = {v: k for k, v in ENTRY_LBL.items()}
-_L = {"بدون": 2000, "10": 7500, "15": 7500}
 DEFAULT_PRICES = {
-    "ريد": dict(_L), "يوز": dict(_L),
-    "نت فارغ": {"بدون": 3000, "10": 7500, "15": 7500},
-    "نت شهري": {"بدون": 40000, "10": None, "15": None},
-    "بلانك": {"بدون": 4500, "10": None, "15": None},
-    "مميز": {"بدون": 0, "10": None, "15": None},
-    "راوتر صغير": {"بدون": 79000, "10": None, "15": None},
-    "راوتر كبير": {"بدون": 129000, "10": None, "15": None},
-    "خطوط مميزة": {"بدون": 0, "10": None, "15": None},
+    "ريد": {"بدون": 2000, "10": None, "12": None, "15": 7500},
+    "يوز": {"بدون": 2000, "10": None, "12": None, "15": 7500},
+    "نت فارغ": {"بدون": 3000, "10": 7500, "12": 9000, "15": None},
+    "نت شهري": {"بدون": 40000, "10": None, "12": None, "15": None},
+    "بلانك": {"بدون": 4500, "10": None, "12": None, "15": None},
+    "مميز": {"بدون": 0, "10": None, "12": None, "15": None},
+    "راوتر صغير": {"بدون": 79000, "10": None, "12": None, "15": None},
+    "راوتر كبير": {"بدون": 129000, "10": None, "12": None, "15": None},
+    "خطوط مميزة": {"بدون": 0, "10": None, "12": None, "15": None},
 }
 try:
     BASE = os.path.dirname(os.path.abspath(__file__))
@@ -213,7 +215,11 @@ def load_settings():
     if "prices" not in s or not isinstance(s["prices"], dict):
         s["prices"] = {k: dict(v) for k, v in DEFAULT_PRICES.items()}
     for it in ITEMS:
-        s["prices"].setdefault(it, {"بدون": 0})
+        if it not in s["prices"]:
+            s["prices"][it] = dict(DEFAULT_PRICES.get(it, {"بدون": 0}))
+        cur = s["prices"][it]
+        for k_, v_ in DEFAULT_PRICES.get(it, {}).items():
+            cur.setdefault(k_, v_)
     return s
 
 
@@ -228,7 +234,7 @@ def save_setting(key, value):
 
 
 # ---- الوصولات ----
-@st.cache_data(ttl=30, show_spinner=False)
+@st.cache_data(ttl=5, show_spinner=False)
 def load_receipts():
     if USE_DB:
         out = []
@@ -302,7 +308,7 @@ def update_receipt(no, rec, old_tax=0):
 
 
 # ---- حركات المخزن (استلام / مسترجع) ----
-@st.cache_data(ttl=30, show_spinner=False)
+@st.cache_data(ttl=5, show_spinner=False)
 def load_movements():
     if USE_DB:
         out = []
@@ -350,7 +356,7 @@ def delete_movement(mid):
 
 
 # ---- حركات الحسابات (دفعة / خصم / رصيد سابق) ----
-@st.cache_data(ttl=30, show_spinner=False)
+@st.cache_data(ttl=5, show_spinner=False)
 def load_entries():
     if USE_DB:
         out = []
@@ -621,6 +627,25 @@ def price_for(prices, item, tabb):
     return float(v) if v is not None and v == v else 0.0
 
 
+def allowed_tabbs(item):
+    return TABB_ALLOWED.get(item, ["بدون"])
+
+
+def tabb_problems(df):
+    out = []
+    for _, r in df.iterrows():
+        if pd.isna(r["الصنف"]):
+            continue
+        q = float(r["الكمية"]) if pd.notna(r["الكمية"]) else 0.0
+        if q <= 0:
+            continue
+        item = str(r["الصنف"])
+        tb = str(r["التبب"]) if pd.notna(r["التبب"]) else "بدون"
+        if tb not in allowed_tabbs(item):
+            out.append(item + ": تبب " + tb + " مو متاح (المتاح: " + " / ".join(allowed_tabbs(item)) + ")")
+    return out
+
+
 def rows_from_editor(df, prices):
     # الكمية لازم > 0. السعر الفارغ = تلقائي من جدول الأسعار، وأي رقم (حتى 0) يعتبر يدوي
     rows = []
@@ -648,7 +673,7 @@ def accounts_table(receipts, entries):
     acc = {}
 
     def get(k):
-        return acc.setdefault(k, {"sup": 0.0, "open": 0.0, "recv": 0.0, "disc": 0.0, "why": []})
+        return acc.setdefault(k, {"sup": 0.0, "open": 0.0, "recv": 0.0, "disc": 0.0, "why": [], "cnt": {}})
 
     for r in receipts:
         if r.get("cancelled"):
@@ -656,6 +681,8 @@ def accounts_table(receipts, entries):
         a = get(acct_key(r["name"], r["number"]))
         a["sup"] += float(r["total"])
         a["recv"] += float(r.get("paid") or 0)
+        for row in r["rows"]:
+            a["cnt"][row["item"]] = a["cnt"].get(row["item"], 0.0) + float(row["qty"])
         d = float(r.get("discount") or 0)
         if d:
             a["disc"] += d
@@ -671,21 +698,32 @@ def accounts_table(receipts, entries):
         else:
             a["disc"] += e["amount"]
             a["why"].append(e.get("reason") or "")
+    items_used = [it for it in ITEMS if any(a["cnt"].get(it) for a in acc.values())]
+    for a in acc.values():
+        for it in a["cnt"]:
+            if it not in items_used:
+                items_used.append(it)
+    num_cols = list(ACC_NUM) + items_used + ["إجمالي الخطوط"]
     rows = []
     for (name, number), a in acc.items():
         need = a["sup"] + a["open"]
-        rows.append({"المكتب": name, "الرقم": number, "مجهّز": a["sup"], "رصيد سابق": a["open"],
-                     "مطلوب": need, "مستلم": a["recv"], "خصم": a["disc"],
-                     "سبب الخصم": " ، ".join(x for x in a["why"] if x),
-                     "متبقي": need - a["recv"] - a["disc"]})
-    df = pd.DataFrame(rows, columns=ACC_COLS)
+        row = {"المكتب": name, "الرقم": number, "مجهّز": a["sup"], "رصيد سابق": a["open"],
+               "مطلوب": need, "مستلم": a["recv"], "خصم": a["disc"],
+               "سبب الخصم": " ، ".join(x for x in a["why"] if x),
+               "متبقي": need - a["recv"] - a["disc"]}
+        for it in items_used:
+            row[it] = a["cnt"].get(it, 0.0)
+        row["إجمالي الخطوط"] = sum(a["cnt"].values())
+        rows.append(row)
+    cols = ACC_COLS + items_used + ["إجمالي الخطوط"]
+    df = pd.DataFrame(rows, columns=cols)
     if df.empty:
-        return df
+        return df, num_cols
     df = df.sort_values("متبقي", ascending=False).reset_index(drop=True)
     tot = {"المكتب": "المجموع", "الرقم": "", "سبب الخصم": ""}
-    for c in ACC_NUM:
+    for c in num_cols:
         tot[c] = float(df[c].sum())
-    return pd.concat([pd.DataFrame([tot]), df], ignore_index=True)
+    return pd.concat([pd.DataFrame([tot]), df], ignore_index=True), num_cols
 
 
 def account_statement(receipts, entries, name, number):
@@ -695,7 +733,10 @@ def account_statement(receipts, entries, name, number):
         if r.get("cancelled") or acct_key(r["name"], r["number"]) != key:
             continue
         d, n = str(r["date"]), int(r["no"])
-        ev.append((d, n * 10, "وصل رقم " + str(n), float(r["total"]), 0.0))
+        det = " ، ".join(
+            x["item"] + ((" تبب " + str(x.get("tabb"))) if x.get("tabb") and x.get("tabb") != "بدون" else "")
+            + " × " + "{:,.0f}".format(x["qty"]) for x in r["rows"])
+        ev.append((d, n * 10, "وصل رقم " + str(n) + (": " + det if det else ""), float(r["total"]), 0.0))
         if r.get("paid"):
             ev.append((d, n * 10 + 1, "مدفوع بالوصل " + str(n), 0.0, float(r["paid"])))
         if r.get("discount"):
@@ -819,6 +860,9 @@ if USE_DB and SB_KEY.startswith("sb_publishable_"):
 if USE_DB:
     _kind = "secret" if SB_KEY.startswith("sb_secret_") else ("legacy" if SB_KEY.startswith("eyJ") else "؟")
     st.caption("✅ متصل بقاعدة البيانات (نوع المفتاح: " + _kind + ")")
+    if st.button("🔄 تحديث البيانات", key="refresh_all"):
+        st.cache_data.clear()
+        st.rerun()
 else:
     st.warning("⚠️ قاعدة البيانات مو مربوطة: البيانات تنحفظ مؤقتاً بملف محلي وتضيع عند إعادة التشغيل. "
                "أضف SUPABASE_URL و SUPABASE_KEY بالـ Secrets.")
@@ -917,7 +961,11 @@ with tab_dispatch:
                 "السعر": st.column_config.NumberColumn("السعر", min_value=0, step=250, format="%d"),
             },
         )
-        st.caption("السعر فارغ = ينكتب تلقائياً من جدول الأسعار. اكتب رقم (حتى 0) إذا تريد تغييره.")
+        st.caption("السعر فارغ = ينكتب تلقائياً من جدول الأسعار. اكتب رقم (حتى 0) إذا تريد تغييره. "
+                   "ريد ويوز: بدون أو 15 | نت فارغ: بدون أو 10 أو 12.")
+        tabb_probs = tabb_problems(edited)
+        if tabb_probs:
+            st.warning(" | ".join(tabb_probs))
         k1, k2, k3 = st.columns(3)
         with k1:
             prev_debt = st.number_input("الدين السابق", min_value=0, value=0, step=1000, key="pd" + kv)
@@ -969,6 +1017,8 @@ with tab_dispatch:
                     st.error("اختار المكتب أو اكتب اسمه أول.")
                 elif not rows:
                     st.error("اكتب كمية صنف واحد على الأقل.")
+                elif tabb_probs:
+                    st.error("صحح التبب أول: " + " | ".join(tabb_probs))
                 else:
                     new_rec = {
                         "date": str(date_val), "time": fmt_time(now_iraq()), "due": str(due_val),
@@ -1263,8 +1313,11 @@ with tab_receipts:
                     e_tax = st.number_input("ضريبة خطوط", min_value=0, value=int(rec.get("line_tax", 0)), step=1000, key="e_tx" + k_)
                 if st.button("💾 حفظ التعديل", type="primary", key="e_save" + k_):
                     e_rows = rows_from_editor(e_items, settings["prices"])
+                    e_probs = tabb_problems(e_items)
                     if not e_rows:
                         st.error("لازم يبقى صنف واحد على الأقل بكمية أكبر من 0.")
+                    elif e_probs:
+                        st.error("صحح التبب أول: " + " | ".join(e_probs))
                     else:
                         if e_pick is not None:
                             e_name, e_num, e_rep = agents[e_pick]["name"], agents[e_pick]["number"], agents[e_pick]["rep"]
@@ -1314,7 +1367,7 @@ with tab_accounts:
 
     if entries is not None:
         today_a = now_iraq().date()
-        adf = accounts_table(receipts, entries)
+        adf, acc_num = accounts_table(receipts, entries)
         if adf.empty:
             st.info("ما كو حسابات بعد. تظهر المكاتب هنا بمجرد ما تحفظ وصل أو تسجل حركة.")
         else:
@@ -1326,10 +1379,10 @@ with tab_accounts:
                 vdf = pd.concat([adf.iloc[:1], adf.iloc[1:][m_.iloc[1:]]], ignore_index=True)
             st.dataframe(
                 vdf, use_container_width=True, hide_index=True,
-                column_config={c_: st.column_config.NumberColumn(c_, format="%d") for c_ in ACC_NUM},
+                column_config={c_: st.column_config.NumberColumn(c_, format="%d") for c_ in acc_num},
             )
             st.caption("مطلوب = مجهّز + رصيد سابق. متبقي = مطلوب − مستلم − خصم. المكاتب بنفس الاسم والرقم تنجمع بحساب واحد. "
-                       "المدفوع والخصم المكتوبين بالوصل ينحسبون تلقائياً.")
+                       "المدفوع والخصم المكتوبين بالوصل ينحسبون تلقائياً. الأعمدة الأخيرة هي أعداد الخطوط المجهّزة لكل صنف.")
             axb = BytesIO()
             adf.to_excel(axb, index=False)
             st.download_button("⬇️ تحميل الحسابات (إكسل)", data=axb.getvalue(),
