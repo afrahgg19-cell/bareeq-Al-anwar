@@ -20,8 +20,10 @@ create table if not exists receipts (
   paid       numeric default 0,
   total      numeric default 0,
   cancelled  boolean default false,
+  line_tax   numeric default 0,
   created_at timestamptz default now()
 );
+alter table receipts add column if not exists line_tax numeric default 0;
 create index if not exists receipts_date_idx on receipts(date);
 
 create table if not exists stock_movements (
@@ -45,3 +47,16 @@ alter table agents          enable row level security;
 alter table receipts        enable row level security;
 alter table stock_movements enable row level security;
 alter table settings        enable row level security;
+
+-- حركات الحسابات: دفعة مستلمة (pay) / خصم (disc) / رصيد سابق (open)
+create table if not exists account_entries (
+  id         bigint generated always as identity primary key,
+  date       date not null,
+  name       text not null,
+  number     text not null default '',
+  kind       text not null check (kind in ('open', 'pay', 'disc')),
+  amount     numeric not null check (amount > 0),
+  reason     text default '',
+  created_at timestamptz default now()
+);
+alter table account_entries enable row level security;
