@@ -43,9 +43,14 @@ MONTHS_AR = ["كانون الثاني", "شباط", "آذار", "نيسان", "�
 IRAQ = timezone(timedelta(hours=3))
 KIND_LBL = {"in": "استلام", "ret": "مسترجع"}
 KIND_REV = {v: k for k, v in KIND_LBL.items()}
-TABB_OPTS = ["بدون", "10", "12", "15"]
+TABB_OPTS = ["بدون", "10", "12", "15", "صفر"]
+PRICE_TABBS = ["بدون", "10", "12", "15"]          # أعمدة جدول الأسعار (صفر = سعره 0 دائماً)
 # التبب المسموح لكل صنف (الباقي: بدون فقط)
-TABB_ALLOWED = {"ريد": ["بدون", "15"], "يوز": ["بدون", "15"], "نت فارغ": ["بدون", "10", "12"]}
+TABB_ALLOWED = {
+    "ريد": ["بدون", "15", "صفر"], "يوز": ["بدون", "15", "صفر"],
+    "نت فارغ": ["بدون", "10", "12", "صفر"],
+    "مميز": ["بدون", "صفر"], "خطوط مميزة": ["بدون", "صفر"],
+}
 ENTRY_LBL = {"pay": "دفعة مستلمة", "disc": "خصم", "open": "رصيد سابق"}
 ENTRY_REV = {v: k for k, v in ENTRY_LBL.items()}
 DEFAULT_PRICES = {
@@ -459,7 +464,7 @@ def receipt_html(no, date_s, time_s, due_s, name, number, rep, rows,
     body_rows = ""
     for i, r in enumerate(rows, start=1):
         tb_ = r.get("tabb")
-        lbl_ = r["item"] + (" (تبب " + str(tb_) + ")" if tb_ and tb_ != "بدون" else "")
+        lbl_ = r["item"] + (" (" + tabb_label(tb_) + ")" if tabb_label(tb_) else "")
         body_rows += (
             "<tr><td>{}</td><td class='item'>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>"
         ).format(i, _html.escape(lbl_), n0(r["qty"]), n0(r["price"]), n0(r["qty"] * r["price"]))
@@ -620,6 +625,8 @@ def receipts_table(shown):
 
 def price_for(prices, item, tabb):
     # سعر الصنف حسب التبب. الخانة الفارغة = نفس سعر (بدون)
+    if tabb == "صفر":
+        return 0.0
     p = prices.get(item, {})
     v = p.get(tabb)
     if v is None or v != v:
@@ -646,8 +653,14 @@ def tabb_problems(df):
     return out
 
 
-def rows_from_editor(df, prices):
-    # الكمية لازم > 0. السعر الفارغ = تلقائي من جدول الأسعار، وأي رقم (حتى 0) يعتبر يدوي
+def tabb_label(tabb):
+    if not tabb or tabb == "بدون":
+        return ""
+    return "مجاني" if tabb == "صفر" else "تبب " + str(tabb)
+
+
+def rows_from_editor(df, prices, keep=None):
+    # السعر ينحسب تلقائياً من الصنف + التبب (جدول الأسعار). keep = أسعار وصل محفوظ تبقى مثل ما هي إذا الصنف والتبب ما تغيروا
     rows = []
     for _, r in df.iterrows():
         q = float(r["الكمية"]) if pd.notna(r["الكمية"]) else 0.0
@@ -655,7 +668,10 @@ def rows_from_editor(df, prices):
             continue
         item = str(r["الصنف"])
         tabb = str(r["التبب"]) if pd.notna(r["التبب"]) else "بدون"
-        price = float(r["السعر"]) if pd.notna(r["السعر"]) else price_for(prices, item, tabb)
+        if keep and (item, tabb) in keep:
+            price = float(keep[(item, tabb)])
+        else:
+            price = price_for(prices, item, tabb)
         rows.append({"item": item, "tabb": tabb, "qty": q, "price": price})
     return rows
 
@@ -734,7 +750,7 @@ def account_statement(receipts, entries, name, number):
             continue
         d, n = str(r["date"]), int(r["no"])
         det = " ، ".join(
-            x["item"] + ((" تبب " + str(x.get("tabb"))) if x.get("tabb") and x.get("tabb") != "بدون" else "")
+            x["item"] + ((" " + tabb_label(x.get("tabb"))) if tabb_label(x.get("tabb")) else "")
             + " × " + "{:,.0f}".format(x["qty"]) for x in r["rows"])
         ev.append((d, n * 10, "وصل رقم " + str(n) + (": " + det if det else ""), float(r["total"]), 0.0))
         if r.get("paid"):
@@ -893,9 +909,9 @@ with tab_dispatch:
             st.caption("عدد المكاتب المحفوظة: " + str(len(agents)))
 
     with st.expander("💰 جدول الأسعار (حسب التبب)"):
-        st.caption("الخانة الفارغة = نفس سعر (بدون). السعر ينكتب تلقائياً بالوصل حسب الصنف والتبب، وتكدر تغيره بالوصل نفسه.")
+        st.caption("الخانة الفارغة = نفس سعر (بدون). السعر ينحسب تلقائياً بالوصل حسب الصنف والتبب اللي تكتبه. تبب (صفر) = مجاني دائماً.")
         pr_df = pd.DataFrame([
-            dict({"الصنف": it_}, **{c_: settings["prices"].get(it_, {}).get(c_) for c_ in TABB_OPTS})
+            dict({"الصنف": it_}, **{c_: settings["prices"].get(it_, {}).get(c_) for c_ in PRICE_TABBS})
             for it_ in ITEMS
         ])
         pr_ed = st.data_editor(
@@ -905,7 +921,7 @@ with tab_dispatch:
         if st.button("حفظ الأسعار", key="price_save"):
             newp = {}
             for _, r_ in pr_ed.iterrows():
-                newp[str(r_["الصنف"])] = {c_: (None if pd.isna(r_[c_]) else float(r_[c_])) for c_ in TABB_OPTS}
+                newp[str(r_["الصنف"])] = {c_: (None if pd.isna(r_[c_]) else float(r_[c_])) for c_ in PRICE_TABBS}
             try:
                 save_setting("prices", newp)
                 st.success("انحفظت الأسعار")
@@ -951,18 +967,16 @@ with tab_dispatch:
             due_val = st.date_input("الاستحقاق", value=today, key="d_due" + kv)
 
         st.write("الأصناف:")
-        base = pd.DataFrame({"الصنف": ["ريد"], "التبب": ["بدون"], "الكمية": [0], "السعر": [float("nan")]})
+        base = pd.DataFrame({"الصنف": ["ريد"], "التبب": ["بدون"], "الكمية": [0]})
         edited = st.data_editor(
             base, num_rows="dynamic", use_container_width=True, key="items_ed" + kv,
             column_config={
                 "الصنف": st.column_config.SelectboxColumn("الصنف", options=ITEMS, required=True),
                 "التبب": st.column_config.SelectboxColumn("التبب", options=TABB_OPTS, required=True),
                 "الكمية": st.column_config.NumberColumn("الكمية", min_value=0, step=1, format="%d"),
-                "السعر": st.column_config.NumberColumn("السعر", min_value=0, step=250, format="%d"),
             },
         )
-        st.caption("السعر فارغ = ينكتب تلقائياً من جدول الأسعار. اكتب رقم (حتى 0) إذا تريد تغييره. "
-                   "ريد ويوز: بدون أو 15 | نت فارغ: بدون أو 10 أو 12.")
+        st.caption("السعر ينحسب تلقائياً حسب الصنف والتبب. ريد ويوز: بدون أو 15 | نت فارغ: بدون أو 10 أو 12 | صفر = مجاني.")
         tabb_probs = tabb_problems(edited)
         if tabb_probs:
             st.warning(" | ".join(tabb_probs))
@@ -1292,14 +1306,12 @@ with tab_receipts:
                 e_items = st.data_editor(
                     pd.DataFrame({"الصنف": [r_["item"] for r_ in rec["rows"]],
                                   "التبب": [r_.get("tabb", "بدون") for r_ in rec["rows"]],
-                                  "الكمية": [r_["qty"] for r_ in rec["rows"]],
-                                  "السعر": [r_["price"] for r_ in rec["rows"]]}),
+                                  "الكمية": [r_["qty"] for r_ in rec["rows"]]}),
                     num_rows="dynamic", use_container_width=True, key="e_it" + k_,
                     column_config={
                         "الصنف": st.column_config.SelectboxColumn("الصنف", options=item_opts, required=True),
                         "التبب": st.column_config.SelectboxColumn("التبب", options=TABB_OPTS, required=True),
                         "الكمية": st.column_config.NumberColumn("الكمية", min_value=0, step=1, format="%d"),
-                        "السعر": st.column_config.NumberColumn("السعر", min_value=0, step=250, format="%d"),
                     },
                 )
                 en1, en2, en3, en4 = st.columns(4)
@@ -1312,7 +1324,8 @@ with tab_receipts:
                 with en4:
                     e_tax = st.number_input("ضريبة خطوط", min_value=0, value=int(rec.get("line_tax", 0)), step=1000, key="e_tx" + k_)
                 if st.button("💾 حفظ التعديل", type="primary", key="e_save" + k_):
-                    e_rows = rows_from_editor(e_items, settings["prices"])
+                    e_rows = rows_from_editor(e_items, settings["prices"],
+                                              keep={(x["item"], x.get("tabb", "بدون")): x["price"] for x in rec["rows"]})
                     e_probs = tabb_problems(e_items)
                     if not e_rows:
                         st.error("لازم يبقى صنف واحد على الأقل بكمية أكبر من 0.")
