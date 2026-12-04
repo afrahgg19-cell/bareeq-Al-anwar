@@ -43,6 +43,20 @@ MONTHS_AR = ["كانون الثاني", "شباط", "آذار", "نيسان", "�
 IRAQ = timezone(timedelta(hours=3))
 KIND_LBL = {"in": "استلام", "ret": "مسترجع"}
 KIND_REV = {v: k for k, v in KIND_LBL.items()}
+TABB_OPTS = ["بدون", "10", "15"]
+ENTRY_LBL = {"pay": "دفعة مستلمة", "disc": "خصم", "open": "رصيد سابق"}
+ENTRY_REV = {v: k for k, v in ENTRY_LBL.items()}
+_L = {"بدون": 2000, "10": 7500, "15": 7500}
+DEFAULT_PRICES = {
+    "ريد": dict(_L), "يوز": dict(_L),
+    "نت فارغ": {"بدون": 3000, "10": 7500, "15": 7500},
+    "نت شهري": {"بدون": 40000, "10": None, "15": None},
+    "بلانك": {"بدون": 4500, "10": None, "15": None},
+    "مميز": {"بدون": 0, "10": None, "15": None},
+    "راوتر صغير": {"بدون": 79000, "10": None, "15": None},
+    "راوتر كبير": {"بدون": 129000, "10": None, "15": None},
+    "خطوط مميزة": {"بدون": 0, "10": None, "15": None},
+}
 try:
     BASE = os.path.dirname(os.path.abspath(__file__))
 except NameError:
@@ -155,6 +169,8 @@ def _local_load():
     d.setdefault("movements", [])
     d.setdefault("last_no", 0)
     d.setdefault("next_mov", 1)
+    d.setdefault("entries", [])
+    d.setdefault("next_entry", 1)
     return d
 
 
@@ -187,12 +203,17 @@ def save_agents(agents):
 # ---- الإعدادات (الرصيد الافتتاحي) ----
 @st.cache_data(ttl=30, show_spinner=False)
 def load_settings():
-    s = {"base_date": "2026-11-01", "base_qty": dict(OPENING_DEFAULT)}
+    s = {"base_date": "2026-11-01", "base_qty": dict(OPENING_DEFAULT),
+         "prices": {k: dict(v) for k, v in DEFAULT_PRICES.items()}}
     if USE_DB:
         for r in _sb().get_all("settings", {"select": "key,value"}):
             s[r["key"]] = r["value"]
     else:
         s.update(_local_load()["settings"])
+    if "prices" not in s or not isinstance(s["prices"], dict):
+        s["prices"] = {k: dict(v) for k, v in DEFAULT_PRICES.items()}
+    for it in ITEMS:
+        s["prices"].setdefault(it, {"بدون": 0})
     return s
 
 
@@ -328,6 +349,55 @@ def delete_movement(mid):
     load_movements.clear()
 
 
+# ---- حركات الحسابات (دفعة / خصم / رصيد سابق) ----
+@st.cache_data(ttl=30, show_spinner=False)
+def load_entries():
+    if USE_DB:
+        out = []
+        for r in _sb().get_all("account_entries", {"select": "*", "order": "date.asc,id.asc"}):
+            out.append({"id": r["id"], "date": r["date"], "name": r.get("name") or "",
+                        "number": r.get("number") or "", "kind": r["kind"],
+                        "amount": num_or_none(r["amount"]), "reason": r.get("reason") or ""})
+        return out
+    return [dict(e, amount=num_or_none(e.get("amount"))) for e in _local_load()["entries"]]
+
+
+def add_entries(items):
+    if USE_DB:
+        _sb().insert("account_entries", items)
+    else:
+        d = _local_load()
+        for e in items:
+            e2 = dict(e)
+            e2["id"] = d["next_entry"]
+            d["next_entry"] += 1
+            d["entries"].append(e2)
+        _local_save(d)
+    load_entries.clear()
+
+
+def update_entry(eid, data):
+    if USE_DB:
+        _sb().update("account_entries", "id", eid, data)
+    else:
+        d = _local_load()
+        for e in d["entries"]:
+            if e["id"] == eid:
+                e.update(data)
+        _local_save(d)
+    load_entries.clear()
+
+
+def delete_entry(eid):
+    if USE_DB:
+        _sb().delete("account_entries", "id", "eq", eid)
+    else:
+        d = _local_load()
+        d["entries"] = [e for e in d["entries"] if e["id"] != eid]
+        _local_save(d)
+    load_entries.clear()
+
+
 # =====================  قراءة ملف الوكلاء  =====================
 def _decode_text(raw):
     if raw[:3] == b"\xef\xbb\xbf":
@@ -382,9 +452,11 @@ def receipt_html(no, date_s, time_s, due_s, name, number, rep, rows,
 
     body_rows = ""
     for i, r in enumerate(rows, start=1):
+        tb_ = r.get("tabb")
+        lbl_ = r["item"] + (" (تبب " + str(tb_) + ")" if tb_ and tb_ != "بدون" else "")
         body_rows += (
             "<tr><td>{}</td><td class='item'>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>"
-        ).format(i, _html.escape(r["item"]), n0(r["qty"]), n0(r["price"]), n0(r["qty"] * r["price"]))
+        ).format(i, _html.escape(lbl_), n0(r["qty"]), n0(r["price"]), n0(r["qty"] * r["price"]))
 
     watermark = "<div class='wm'>معاينة</div>" if preview else ""
     script = ""
@@ -539,6 +611,113 @@ def receipts_table(shown):
     df = pd.concat([pd.DataFrame([tot]), df], ignore_index=True)
     return df, num_cols
 
+
+def price_for(prices, item, tabb):
+    # سعر الصنف حسب التبب. الخانة الفارغة = نفس سعر (بدون)
+    p = prices.get(item, {})
+    v = p.get(tabb)
+    if v is None or v != v:
+        v = p.get("بدون")
+    return float(v) if v is not None and v == v else 0.0
+
+
+def rows_from_editor(df, prices):
+    # الكمية لازم > 0. السعر الفارغ = تلقائي من جدول الأسعار، وأي رقم (حتى 0) يعتبر يدوي
+    rows = []
+    for _, r in df.iterrows():
+        q = float(r["الكمية"]) if pd.notna(r["الكمية"]) else 0.0
+        if pd.isna(r["الصنف"]) or q <= 0:
+            continue
+        item = str(r["الصنف"])
+        tabb = str(r["التبب"]) if pd.notna(r["التبب"]) else "بدون"
+        price = float(r["السعر"]) if pd.notna(r["السعر"]) else price_for(prices, item, tabb)
+        rows.append({"item": item, "tabb": tabb, "qty": q, "price": price})
+    return rows
+
+
+ACC_COLS = ["المكتب", "الرقم", "مجهّز", "رصيد سابق", "مطلوب", "مستلم", "خصم", "سبب الخصم", "متبقي"]
+ACC_NUM = ["مجهّز", "رصيد سابق", "مطلوب", "مستلم", "خصم", "متبقي"]
+
+
+def acct_key(name, number):
+    return (str(name).strip(), str(number).strip())
+
+
+def accounts_table(receipts, entries):
+    # كل مكتب (نفس الاسم + نفس الرقم) = حساب واحد. الوصل الملغي ما ينحسب
+    acc = {}
+
+    def get(k):
+        return acc.setdefault(k, {"sup": 0.0, "open": 0.0, "recv": 0.0, "disc": 0.0, "why": []})
+
+    for r in receipts:
+        if r.get("cancelled"):
+            continue
+        a = get(acct_key(r["name"], r["number"]))
+        a["sup"] += float(r["total"])
+        a["recv"] += float(r.get("paid") or 0)
+        d = float(r.get("discount") or 0)
+        if d:
+            a["disc"] += d
+            a["why"].append("خصم بالوصل " + str(r["no"]))
+    for e in entries:
+        if e.get("amount") is None:
+            continue
+        a = get(acct_key(e["name"], e["number"]))
+        if e["kind"] == "open":
+            a["open"] += e["amount"]
+        elif e["kind"] == "pay":
+            a["recv"] += e["amount"]
+        else:
+            a["disc"] += e["amount"]
+            a["why"].append(e.get("reason") or "")
+    rows = []
+    for (name, number), a in acc.items():
+        need = a["sup"] + a["open"]
+        rows.append({"المكتب": name, "الرقم": number, "مجهّز": a["sup"], "رصيد سابق": a["open"],
+                     "مطلوب": need, "مستلم": a["recv"], "خصم": a["disc"],
+                     "سبب الخصم": " ، ".join(x for x in a["why"] if x),
+                     "متبقي": need - a["recv"] - a["disc"]})
+    df = pd.DataFrame(rows, columns=ACC_COLS)
+    if df.empty:
+        return df
+    df = df.sort_values("متبقي", ascending=False).reset_index(drop=True)
+    tot = {"المكتب": "المجموع", "الرقم": "", "سبب الخصم": ""}
+    for c in ACC_NUM:
+        tot[c] = float(df[c].sum())
+    return pd.concat([pd.DataFrame([tot]), df], ignore_index=True)
+
+
+def account_statement(receipts, entries, name, number):
+    key = acct_key(name, number)
+    ev = []
+    for r in receipts:
+        if r.get("cancelled") or acct_key(r["name"], r["number"]) != key:
+            continue
+        d, n = str(r["date"]), int(r["no"])
+        ev.append((d, n * 10, "وصل رقم " + str(n), float(r["total"]), 0.0))
+        if r.get("paid"):
+            ev.append((d, n * 10 + 1, "مدفوع بالوصل " + str(n), 0.0, float(r["paid"])))
+        if r.get("discount"):
+            ev.append((d, n * 10 + 2, "خصم بالوصل " + str(n), 0.0, float(r["discount"])))
+    for e in entries:
+        if e.get("amount") is None or acct_key(e["name"], e["number"]) != key:
+            continue
+        seq = 10 ** 9 + int(e["id"])
+        why = (" - " + e["reason"]) if e.get("reason") else ""
+        if e["kind"] == "open":
+            ev.append((str(e["date"]), seq, "رصيد سابق" + why, e["amount"], 0.0))
+        elif e["kind"] == "pay":
+            ev.append((str(e["date"]), seq, "دفعة مستلمة" + why, 0.0, e["amount"]))
+        else:
+            ev.append((str(e["date"]), seq, "خصم" + why, 0.0, e["amount"]))
+    ev.sort(key=lambda x: (x[0], x[1]))
+    bal, out = 0.0, []
+    for d, _, desc, deb, cred in ev:
+        bal += deb - cred
+        out.append({"التاريخ": d, "البيان": desc, "مدين": deb, "دائن": cred, "الرصيد": bal})
+    return pd.DataFrame(out, columns=["التاريخ", "البيان", "مدين", "دائن", "الرصيد"])
+
 # =====================  حسابات المخزن  =====================
 def stock_report(settings, receipts, movements, start, end):
     # start / end: تواريخ نصية YYYY-MM-DD (شاملة)
@@ -644,8 +823,8 @@ else:
     st.warning("⚠️ قاعدة البيانات مو مربوطة: البيانات تنحفظ مؤقتاً بملف محلي وتضيع عند إعادة التشغيل. "
                "أضف SUPABASE_URL و SUPABASE_KEY بالـ Secrets.")
 
-tab_dispatch, tab_store, tab_receipts, tab_reports = st.tabs(
-    ["التجهيز", "المخزن", "الوصولات", "التقارير"]
+tab_dispatch, tab_store, tab_receipts, tab_accounts = st.tabs(
+    ["التجهيز", "المخزن", "الوصولات", "الحسابات"]
 )
 
 # ---------------- تبويب التجهيز ----------------
@@ -668,6 +847,27 @@ with tab_dispatch:
                     st.error("تعذر قراءة/حفظ الملف: " + repr(e))
         if agents:
             st.caption("عدد المكاتب المحفوظة: " + str(len(agents)))
+
+    with st.expander("💰 جدول الأسعار (حسب التبب)"):
+        st.caption("الخانة الفارغة = نفس سعر (بدون). السعر ينكتب تلقائياً بالوصل حسب الصنف والتبب، وتكدر تغيره بالوصل نفسه.")
+        pr_df = pd.DataFrame([
+            dict({"الصنف": it_}, **{c_: settings["prices"].get(it_, {}).get(c_) for c_ in TABB_OPTS})
+            for it_ in ITEMS
+        ])
+        pr_ed = st.data_editor(
+            pr_df, hide_index=True, use_container_width=True, disabled=["الصنف"], key="price_ed",
+            column_config={c_: st.column_config.NumberColumn(c_, min_value=0, step=500, format="%d") for c_ in TABB_OPTS},
+        )
+        if st.button("حفظ الأسعار", key="price_save"):
+            newp = {}
+            for _, r_ in pr_ed.iterrows():
+                newp[str(r_["الصنف"])] = {c_: (None if pd.isna(r_[c_]) else float(r_[c_])) for c_ in TABB_OPTS}
+            try:
+                save_setting("prices", newp)
+                st.success("انحفظت الأسعار")
+                st.rerun()
+            except Exception as e:
+                st.error("ما انحفظت: " + str(e))
 
     seen = {}
     for a_ in agents:
@@ -706,16 +906,18 @@ with tab_dispatch:
         with d2:
             due_val = st.date_input("الاستحقاق", value=today, key="d_due" + kv)
 
-        st.write("الأصناف (الكمية والسعر يدوي، والإجمالي يتحسب):")
-        base = pd.DataFrame({"الصنف": ["ريد"], "الكمية": [0], "السعر": [0]})
+        st.write("الأصناف:")
+        base = pd.DataFrame({"الصنف": ["ريد"], "التبب": ["بدون"], "الكمية": [0], "السعر": [float("nan")]})
         edited = st.data_editor(
             base, num_rows="dynamic", use_container_width=True, key="items_ed" + kv,
             column_config={
                 "الصنف": st.column_config.SelectboxColumn("الصنف", options=ITEMS, required=True),
+                "التبب": st.column_config.SelectboxColumn("التبب", options=TABB_OPTS, required=True),
                 "الكمية": st.column_config.NumberColumn("الكمية", min_value=0, step=1, format="%d"),
                 "السعر": st.column_config.NumberColumn("السعر", min_value=0, step=250, format="%d"),
             },
         )
+        st.caption("السعر فارغ = ينكتب تلقائياً من جدول الأسعار. اكتب رقم (حتى 0) إذا تريد تغييره.")
         k1, k2, k3 = st.columns(3)
         with k1:
             prev_debt = st.number_input("الدين السابق", min_value=0, value=0, step=1000, key="pd" + kv)
@@ -725,12 +927,7 @@ with tab_dispatch:
             paid = st.number_input("المدفوع", min_value=0, value=0, step=1000, key="pa" + kv)
         line_tax = st.number_input("ضريبة خطوط", min_value=0, value=0, step=1000, key="lt" + kv)
 
-    rows = []
-    for _, r in edited.iterrows():
-        qty_ = float(r["الكمية"]) if pd.notna(r["الكمية"]) else 0.0
-        price_ = float(r["السعر"]) if pd.notna(r["السعر"]) else 0.0
-        if pd.notna(r["الصنف"]) and qty_ > 0:
-            rows.append({"item": str(r["الصنف"]), "qty": qty_, "price": price_})
+    rows = rows_from_editor(edited, settings["prices"])
 
     cur_name = agents[idx]["name"] if idx is not None else (man_name or "—")
     cur_num = agents[idx]["number"] if idx is not None else (man_num or "—")
@@ -1044,11 +1241,13 @@ with tab_receipts:
                 item_opts = list(ITEMS) + [r_["item"] for r_ in rec["rows"] if r_["item"] not in ITEMS]
                 e_items = st.data_editor(
                     pd.DataFrame({"الصنف": [r_["item"] for r_ in rec["rows"]],
+                                  "التبب": [r_.get("tabb", "بدون") for r_ in rec["rows"]],
                                   "الكمية": [r_["qty"] for r_ in rec["rows"]],
                                   "السعر": [r_["price"] for r_ in rec["rows"]]}),
                     num_rows="dynamic", use_container_width=True, key="e_it" + k_,
                     column_config={
                         "الصنف": st.column_config.SelectboxColumn("الصنف", options=item_opts, required=True),
+                        "التبب": st.column_config.SelectboxColumn("التبب", options=TABB_OPTS, required=True),
                         "الكمية": st.column_config.NumberColumn("الكمية", min_value=0, step=1, format="%d"),
                         "السعر": st.column_config.NumberColumn("السعر", min_value=0, step=250, format="%d"),
                     },
@@ -1063,12 +1262,7 @@ with tab_receipts:
                 with en4:
                     e_tax = st.number_input("ضريبة خطوط", min_value=0, value=int(rec.get("line_tax", 0)), step=1000, key="e_tx" + k_)
                 if st.button("💾 حفظ التعديل", type="primary", key="e_save" + k_):
-                    e_rows = []
-                    for _, r_ in e_items.iterrows():
-                        q_ = float(r_["الكمية"]) if pd.notna(r_["الكمية"]) else 0.0
-                        p_ = float(r_["السعر"]) if pd.notna(r_["السعر"]) else 0.0
-                        if pd.notna(r_["الصنف"]) and q_ > 0:
-                            e_rows.append({"item": str(r_["الصنف"]), "qty": q_, "price": p_})
+                    e_rows = rows_from_editor(e_items, settings["prices"])
                     if not e_rows:
                         st.error("لازم يبقى صنف واحد على الأقل بكمية أكبر من 0.")
                     else:
@@ -1095,6 +1289,167 @@ with tab_receipts:
             height=640, scrolling=True,
         )
 
-# ---------------- تبويب التقارير ----------------
-with tab_reports:
-    st.info("هنا نضيف تقاريرك الحالية (التوزيع، الكوالتي، الحافز...) بعد ما نخلص المخزن.")
+# ---------------- تبويب الحسابات ----------------
+ACC_SQL = """create table if not exists account_entries (
+  id         bigint generated always as identity primary key,
+  date       date not null,
+  name       text not null,
+  number     text not null default '',
+  kind       text not null check (kind in ('open', 'pay', 'disc')),
+  amount     numeric not null check (amount > 0),
+  reason     text default '',
+  created_at timestamptz default now()
+);
+alter table account_entries enable row level security;"""
+
+with tab_accounts:
+    st.subheader("الحسابات")
+    try:
+        entries = load_entries()
+    except Exception as e:
+        entries = None
+        st.error("جدول الحسابات مو موجود بقاعدة البيانات بعد: " + str(e))
+        st.info("شغّل هذا بـ Supabase ← SQL Editor ← Run، وبعدها حدّث الصفحة:")
+        st.code(ACC_SQL, language="sql")
+
+    if entries is not None:
+        today_a = now_iraq().date()
+        adf = accounts_table(receipts, entries)
+        if adf.empty:
+            st.info("ما كو حسابات بعد. تظهر المكاتب هنا بمجرد ما تحفظ وصل أو تسجل حركة.")
+        else:
+            q_ = st.text_input("بحث عن مكتب (اسم أو رقم)", key="acc_search")
+            vdf = adf
+            if q_.strip():
+                m_ = adf["المكتب"].astype(str).str.contains(q_.strip(), case=False, na=False) | \
+                     adf["الرقم"].astype(str).str.contains(q_.strip(), na=False)
+                vdf = pd.concat([adf.iloc[:1], adf.iloc[1:][m_.iloc[1:]]], ignore_index=True)
+            st.dataframe(
+                vdf, use_container_width=True, hide_index=True,
+                column_config={c_: st.column_config.NumberColumn(c_, format="%d") for c_ in ACC_NUM},
+            )
+            st.caption("مطلوب = مجهّز + رصيد سابق. متبقي = مطلوب − مستلم − خصم. المكاتب بنفس الاسم والرقم تنجمع بحساب واحد. "
+                       "المدفوع والخصم المكتوبين بالوصل ينحسبون تلقائياً.")
+            axb = BytesIO()
+            adf.to_excel(axb, index=False)
+            st.download_button("⬇️ تحميل الحسابات (إكسل)", data=axb.getvalue(),
+                               file_name="الحسابات_" + str(today_a) + ".xlsx",
+                               mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+
+        # ---- إضافة دفعة / خصم / رصيد سابق ----
+        av = str(st.session_state.get("ac_v", 0))
+        with st.expander("➕ تسجيل دفعة / خصم / رصيد سابق"):
+            x1, x2 = st.columns(2)
+            with x1:
+                a_kind = st.selectbox("النوع", list(ENTRY_REV.keys()), key="ac_kind" + av)
+            with x2:
+                a_date = st.date_input("التاريخ", value=today_a, key="ac_date" + av)
+            a_off = st.selectbox("المكتب", range(len(agents)), format_func=lambda i: labels[i],
+                                 index=None, placeholder="ابحث عن المكتب...", key="ac_off" + av)
+            a_mname = a_mnum = ""
+            if a_off is None:
+                y1, y2 = st.columns(2)
+                with y1:
+                    a_mname = st.text_input("اسم المكتب (يدوي)", key="ac_mn" + av)
+                with y2:
+                    a_mnum = st.text_input("رقم المكتب (يدوي)", key="ac_mu" + av)
+            z1, z2 = st.columns(2)
+            with z1:
+                a_amt = st.number_input("المبلغ", min_value=0, value=0, step=1000, key="ac_amt" + av)
+            with z2:
+                a_why = st.text_input("السبب / ملاحظة (مطلوب للخصم)", key="ac_why" + av)
+            if st.button("حفظ", type="primary", key="ac_save"):
+                nm_ = agents[a_off]["name"] if a_off is not None else a_mname.strip()
+                nu_ = agents[a_off]["number"] if a_off is not None else a_mnum.strip()
+                if not nm_:
+                    st.error("اختار المكتب أو اكتب اسمه.")
+                elif a_amt <= 0:
+                    st.error("اكتب المبلغ.")
+                elif ENTRY_REV[a_kind] == "disc" and not a_why.strip():
+                    st.error("اكتب سبب الخصم.")
+                else:
+                    try:
+                        add_entries([{"date": str(a_date), "name": nm_, "number": nu_,
+                                      "kind": ENTRY_REV[a_kind], "amount": float(a_amt), "reason": a_why.strip()}])
+                        st.session_state["ac_v"] = int(av) + 1
+                        st.rerun()
+                    except Exception as e:
+                        st.error("ما انحفظ: " + str(e))
+
+        # ---- تعديل وحذف ----
+        aev = str(st.session_state.get("ae_v", 0))
+        with st.expander("✏️ تعديل وحذف حركات الحسابات"):
+            st.caption("عدّل مباشرة بالجدول. للحذف حدّد الصف واضغط أيقونة الحذف 🗑️، بعدها حفظ التعديلات.")
+            edf = pd.DataFrame(
+                [{"id": e_["id"], "التاريخ": date.fromisoformat(str(e_["date"])), "المكتب": e_["name"],
+                  "الرقم": e_["number"], "النوع": ENTRY_LBL[e_["kind"]],
+                  "المبلغ": e_["amount"], "السبب": e_.get("reason", "")} for e_ in reversed(entries)],
+                columns=["id", "التاريخ", "المكتب", "الرقم", "النوع", "المبلغ", "السبب"],
+            )
+            e_ed = st.data_editor(
+                edf, num_rows="dynamic", use_container_width=True, hide_index=True,
+                disabled=["id"], key="ae_ed" + aev,
+                column_config={
+                    "id": None,
+                    "التاريخ": st.column_config.DateColumn("التاريخ", format="YYYY-MM-DD"),
+                    "النوع": st.column_config.SelectboxColumn("النوع", options=list(ENTRY_REV.keys()), required=True),
+                    "المبلغ": st.column_config.NumberColumn("المبلغ", min_value=0, step=1000, format="%d"),
+                },
+            )
+            if st.button("💾 حفظ التعديلات", type="primary", key="ae_save"):
+                old_e = {e_["id"]: e_ for e_ in entries}
+                keep_e, add_e, upd_e, bad_e = set(), [], [], []
+                for pos, (_, r_) in enumerate(e_ed.iterrows(), start=1):
+                    has_id = pd.notna(r_["id"])
+                    if not has_id and pd.isna(r_["المكتب"]) and pd.isna(r_["التاريخ"]):
+                        continue
+                    ok = (pd.notna(r_["التاريخ"]) and pd.notna(r_["المكتب"]) and str(r_["المكتب"]).strip() != ""
+                          and r_["النوع"] in ENTRY_REV and pd.notna(r_["المبلغ"]) and r_["المبلغ"] > 0)
+                    if not ok:
+                        bad_e.append(pos)
+                        continue
+                    rowd = {"date": pd.Timestamp(r_["التاريخ"]).date().isoformat(), "name": str(r_["المكتب"]).strip(),
+                            "number": "" if pd.isna(r_["الرقم"]) else str(r_["الرقم"]).strip(),
+                            "kind": ENTRY_REV[r_["النوع"]], "amount": float(r_["المبلغ"]),
+                            "reason": "" if pd.isna(r_["السبب"]) else str(r_["السبب"])}
+                    if has_id:
+                        eid = int(r_["id"])
+                        keep_e.add(eid)
+                        o = old_e.get(eid)
+                        if o and any(o[k] != rowd[k] for k in ("date", "name", "number", "kind", "reason")) or \
+                                (o and (o["amount"] is None or abs(o["amount"] - rowd["amount"]) > 1e-9)):
+                            upd_e.append((eid, rowd))
+                    else:
+                        add_e.append(rowd)
+                if bad_e:
+                    st.error("الصفوف رقم " + " ، ".join(str(x) for x in bad_e)
+                             + " ناقصة (التاريخ، المكتب، النوع، المبلغ أكبر من 0).")
+                else:
+                    try:
+                        for eid in old_e:
+                            if eid not in keep_e:
+                                delete_entry(eid)
+                        for eid, rowd in upd_e:
+                            update_entry(eid, rowd)
+                        if add_e:
+                            add_entries(add_e)
+                        st.session_state["ae_v"] = int(aev) + 1
+                        st.rerun()
+                    except Exception as e:
+                        st.error("ما انحفظ: " + str(e))
+
+        # ---- كشف حساب ----
+        with st.expander("📄 كشف حساب مكتب"):
+            ks = [(r_["المكتب"], r_["الرقم"]) for _, r_ in adf.iloc[1:].iterrows()] if not adf.empty else []
+            if not ks:
+                st.info("ما كو حسابات.")
+            else:
+                ki = st.selectbox("المكتب", range(len(ks)), format_func=lambda i: ks[i][0] + " - " + str(ks[i][1]), key="st_acc")
+                sdf = account_statement(receipts, entries, ks[ki][0], ks[ki][1])
+                st.dataframe(sdf, use_container_width=True, hide_index=True,
+                             column_config={c_: st.column_config.NumberColumn(c_, format="%d") for c_ in ["مدين", "دائن", "الرصيد"]})
+                sxb = BytesIO()
+                sdf.to_excel(sxb, index=False)
+                st.download_button("⬇️ تحميل كشف الحساب (إكسل)", data=sxb.getvalue(),
+                                   file_name="كشف_حساب_" + str(ks[ki][0]) + ".xlsx",
+                                   mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
