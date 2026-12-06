@@ -616,7 +616,7 @@ def receipts_table(shown):
         for row in r["rows"]:
             cnt[row["item"]] += row["qty"]
         d = {"رقم الوصل": str(r["no"]), "التاريخ": r["date"], "المكتب": r["name"],
-             "الحالة": "ملغي" if r.get("cancelled") else ""}
+             "المندوب": r.get("rep") or "", "الحالة": "ملغي" if r.get("cancelled") else ""}
         for c in cols:
             d[c] = cnt[c] * sg
         d["إجمالي الخطوط"] = sum(cnt.values()) * sg
@@ -624,7 +624,7 @@ def receipts_table(shown):
         data.append(d)
     df = pd.DataFrame(data)
     num_cols = cols + ["إجمالي الخطوط", "المبلغ"]
-    tot = {"رقم الوصل": "المجموع الصافي", "التاريخ": "", "المكتب": "", "الحالة": ""}
+    tot = {"رقم الوصل": "المجموع الصافي", "التاريخ": "", "المكتب": "", "المندوب": "", "الحالة": ""}
     for c in num_cols:
         tot[c] = float(df[c].sum())
     df = pd.concat([pd.DataFrame([tot]), df], ignore_index=True)
