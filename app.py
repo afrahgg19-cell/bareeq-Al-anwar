@@ -644,6 +644,20 @@ def rep_changes(receipts, agents):
     return out
 
 
+def live_reps(receipts, agents):
+    # اسم المندوب ينسحب دائماً من ملف الوكلاء الحالي (بالرقم، وإذا ما لقى بالاسم)
+    by_num = {str(a["number"]).strip(): a for a in agents}
+    by_name = {}
+    for a in agents:
+        by_name.setdefault(str(a["name"]).strip(), a)
+    out = []
+    for r in receipts:
+        a = by_num.get(str(r["number"]).strip()) or by_name.get(str(r["name"]).strip())
+        new = str(a.get("rep") or "").strip() if a else ""
+        out.append(dict(r, rep=new) if new else r)
+    return out
+
+
 def receipts_table(shown, by_rep=False):
     # جدول الوصولات: عدد الخطوط المجهّزة لكل صنف. الوصل الملغي يطلع بالسالب. الصف الأول = المجموع الصافي
     cols = list(ITEMS)
@@ -916,6 +930,7 @@ try:
     settings = load_settings()
     receipts = load_receipts()
     movements = load_movements()
+    receipts = live_reps(receipts, agents)
 except Exception as e:
     st.error("تعذر الاتصال بقاعدة البيانات: " + str(e))
     st.info("تأكد من SUPABASE_URL و SUPABASE_KEY بالـ Secrets، ومن تشغيل ملف supabase_setup.sql.")
@@ -952,6 +967,11 @@ with tab_dispatch:
                     agents_new = parse_agents(up.getvalue())
                     if agents_new:
                         save_agents(agents_new)
+                        try:
+                            load_receipts.clear()
+                            apply_rep_changes(rep_changes(load_receipts(), agents_new))
+                        except Exception:
+                            pass
                         st.session_state["agents_sig"] = sig
                         agents = agents_new
                         st.success("تم تحميل " + str(len(agents_new)) + " مكتب")
@@ -1298,25 +1318,6 @@ with tab_receipts:
     if not receipts:
         st.info("ما كو وصولات محفوظة بعد.")
     else:
-        with st.expander("👤 تحديث أسماء المناديب بالوصولات السابقة (من ملف الوكلاء)"):
-            if not agents:
-                st.info("ارفع ملف الوكلاء أول (من تبويب التجهيز).")
-            else:
-                chg = rep_changes(receipts, agents)
-                if not chg:
-                    st.success("كل الوصولات مطابقة لأسماء المناديب الحالية.")
-                else:
-                    st.write("عدد الوصولات اللي راح يتغير مندوبها: " + str(len(chg)))
-                    st.dataframe(pd.DataFrame(chg, columns=["رقم الوصل", "المكتب", "المندوب الحالي", "المندوب الجديد"]),
-                                 use_container_width=True, hide_index=True)
-                    if st.button("✅ طبّق على كل الوصولات", type="primary", key="rep_apply"):
-                        try:
-                            apply_rep_changes(chg)
-                            st.success("تم تحديث " + str(len(chg)) + " وصل")
-                            st.rerun()
-                        except Exception as e:
-                            st.error("ما انحفظ: " + str(e))
-
         f_mode = st.radio("عرض الوصولات", ["الكل", "اليوم", "هذا الشهر"], horizontal=True, key="rc_filter")
         t_today = str(now_iraq().date())
         shown = [r for r in receipts
