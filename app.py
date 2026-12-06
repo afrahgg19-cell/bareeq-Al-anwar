@@ -163,6 +163,11 @@ class SB:
                                        params={col: "eq." + str(val)}, json=data, timeout=30))
         return r
 
+    def update_in(self, table, col, values, data):
+        vals = ",".join(str(v) for v in values)
+        return self._check(requests.patch(self.base + "/" + table, headers=self.h,
+                                          params={col: "in.(" + vals + ")"}, json=data, timeout=60))
+
     def delete(self, table, col, op, val):
         return self._check(requests.delete(self.base + "/" + table, headers=self.h,
                                            params={col: op + "." + str(val)}, timeout=30))
@@ -316,6 +321,26 @@ def update_receipt(no, rec, old_tax=0):
         for r in d["receipts"]:
             if r["no"] == no:
                 r.update(rec)
+        _local_save(d)
+    load_receipts.clear()
+
+
+def apply_rep_changes(changes):
+    # changes: [(no, name, old_rep, new_rep)] -> يحدّث اسم المندوب بالوصولات
+    groups = {}
+    for no, _, _, new in changes:
+        groups.setdefault(new, []).append(no)
+    if USE_DB:
+        db = _sb()
+        for new, nos in groups.items():
+            for i in range(0, len(nos), 100):
+                db.update_in("receipts", "no", nos[i:i + 100], {"rep": new})
+    else:
+        d = _local_load()
+        new_by_no = {no: new for no, _, _, new in changes}
+        for r in d["receipts"]:
+            if r["no"] in new_by_no:
+                r["rep"] = new_by_no[r["no"]]
         _local_save(d)
     load_receipts.clear()
 
@@ -601,7 +626,25 @@ button{background:var(--navy);color:var(--gold2);border:0;border-radius:8px;padd
 
 
 
-def receipts_table(shown):
+def rep_changes(receipts, agents):
+    # يطابق كل وصل مع المكتب بملف الوكلاء (بالرقم، وإذا ما لقى بالاسم) ويرجع الوصولات اللي مندوبها مختلف
+    by_num = {str(a["number"]).strip(): a for a in agents}
+    by_name = {}
+    for a in agents:
+        by_name.setdefault(str(a["name"]).strip(), a)
+    out = []
+    for r in receipts:
+        a = by_num.get(str(r["number"]).strip()) or by_name.get(str(r["name"]).strip())
+        if not a:
+            continue
+        new = str(a.get("rep") or "").strip()
+        old = str(r.get("rep") or "").strip()
+        if new and new != old:
+            out.append((r["no"], r["name"], old, new))
+    return out
+
+
+def receipts_table(shown, by_rep=False):
     # جدول الوصولات: عدد الخطوط المجهّزة لكل صنف. الوصل الملغي يطلع بالسالب. الصف الأول = المجموع الصافي
     cols = list(ITEMS)
     for r in shown:
@@ -610,7 +653,9 @@ def receipts_table(shown):
                 cols.append(row["item"])
     cols = [c for c in cols if any(row["item"] == c for r in shown for row in r["rows"])]
     data = []
-    for r in reversed(shown):
+    order = (sorted(shown, key=lambda x: ((x.get("rep") or "\uffff"), -int(x["no"]))) if by_rep
+             else list(reversed(shown)))
+    for r in order:
         sg = -1 if r.get("cancelled") else 1
         cnt = {c: 0.0 for c in cols}
         for row in r["rows"]:
@@ -1253,6 +1298,25 @@ with tab_receipts:
     if not receipts:
         st.info("ما كو وصولات محفوظة بعد.")
     else:
+        with st.expander("👤 تحديث أسماء المناديب بالوصولات السابقة (من ملف الوكلاء)"):
+            if not agents:
+                st.info("ارفع ملف الوكلاء أول (من تبويب التجهيز).")
+            else:
+                chg = rep_changes(receipts, agents)
+                if not chg:
+                    st.success("كل الوصولات مطابقة لأسماء المناديب الحالية.")
+                else:
+                    st.write("عدد الوصولات اللي راح يتغير مندوبها: " + str(len(chg)))
+                    st.dataframe(pd.DataFrame(chg, columns=["رقم الوصل", "المكتب", "المندوب الحالي", "المندوب الجديد"]),
+                                 use_container_width=True, hide_index=True)
+                    if st.button("✅ طبّق على كل الوصولات", type="primary", key="rep_apply"):
+                        try:
+                            apply_rep_changes(chg)
+                            st.success("تم تحديث " + str(len(chg)) + " وصل")
+                            st.rerun()
+                        except Exception as e:
+                            st.error("ما انحفظ: " + str(e))
+
         f_mode = st.radio("عرض الوصولات", ["الكل", "اليوم", "هذا الشهر"], horizontal=True, key="rc_filter")
         t_today = str(now_iraq().date())
         shown = [r for r in receipts
@@ -1261,7 +1325,8 @@ with tab_receipts:
         if not shown:
             st.info("ما كو وصولات بهالفترة.")
         else:
-            tdf, tnum = receipts_table(shown)
+            sort_mode = st.radio("ترتيب الجدول", ["الأحدث أولاً", "حسب المندوب"], horizontal=True, key="rc_sort")
+            tdf, tnum = receipts_table(shown, by_rep=(sort_mode == "حسب المندوب"))
             show_df = tdf.copy()
             show_df[tnum] = show_df[tnum].where(show_df[tnum] != 0)      # الأصفار تطلع فارغة
             st.dataframe(
