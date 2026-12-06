@@ -108,6 +108,14 @@ def num_or_none(v):
         return None
 
 
+def sel_col(label, options, default=None):
+    # غير إجباري: الصف الجديد ينقبل فوراً حتى لو لسه ما حددت كل الخانات (ترتيب الاختيار ما يهم)
+    try:
+        return st.column_config.SelectboxColumn(label, options=options, default=default, required=False)
+    except TypeError:
+        return st.column_config.SelectboxColumn(label, options=options, required=False)
+
+
 def to_int(v):
     try:
         f = float(v)
@@ -641,10 +649,11 @@ def allowed_tabbs(item):
 def tabb_problems(df):
     out = []
     for _, r in df.iterrows():
-        if pd.isna(r["الصنف"]):
-            continue
         q = float(r["الكمية"]) if pd.notna(r["الكمية"]) else 0.0
         if q <= 0:
+            continue
+        if pd.isna(r["الصنف"]):
+            out.append("في صف بكمية " + "{:,.0f}".format(q) + " بدون صنف (اختار الصنف وإلا ما يطلع بالوصل)")
             continue
         item = str(r["الصنف"])
         tb = str(r["التبب"]) if pd.notna(r["التبب"]) else "بدون"
@@ -971,8 +980,8 @@ with tab_dispatch:
         edited = st.data_editor(
             base, num_rows="dynamic", use_container_width=True, key="items_ed" + kv,
             column_config={
-                "الصنف": st.column_config.SelectboxColumn("الصنف", options=ITEMS, required=True),
-                "التبب": st.column_config.SelectboxColumn("التبب", options=TABB_OPTS, required=True),
+                "الصنف": sel_col("الصنف", ITEMS),
+                "التبب": sel_col("التبب", TABB_OPTS, default="بدون"),
                 "الكمية": st.column_config.NumberColumn("الكمية", min_value=0, step=1, format="%d"),
             },
         )
@@ -1309,8 +1318,8 @@ with tab_receipts:
                                   "الكمية": [r_["qty"] for r_ in rec["rows"]]}),
                     num_rows="dynamic", use_container_width=True, key="e_it" + k_,
                     column_config={
-                        "الصنف": st.column_config.SelectboxColumn("الصنف", options=item_opts, required=True),
-                        "التبب": st.column_config.SelectboxColumn("التبب", options=TABB_OPTS, required=True),
+                        "الصنف": sel_col("الصنف", item_opts),
+                        "التبب": sel_col("التبب", TABB_OPTS, default="بدون"),
                         "الكمية": st.column_config.NumberColumn("الكمية", min_value=0, step=1, format="%d"),
                     },
                 )
