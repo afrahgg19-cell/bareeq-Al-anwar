@@ -58,7 +58,11 @@ TABB_ALLOWED = {
 }
 ENTRY_LBL = {"pay": "دفعة مستلمة", "disc": "خصم", "open": "رصيد سابق"}
 ENTRY_REV = {v: k for k, v in ENTRY_LBL.items()}
-DEFAULT_PRICES = {it_: {"بدون": 2000, "10": 2000, "12": 2000, "15": 2000} for it_ in ITEMS}
+# الخطوط (ريد، يوز، نت فارغ، مميز، خطوط مميزة) كلها 2000. الشهري والبلانك والراوترات تبقى بأسعارها
+DEFAULT_PRICES = {it_: {"بدون": 2000, "10": 2000, "12": 2000, "15": 2000}
+                  for it_ in ["ريد", "يوز", "نت فارغ", "مميز", "خطوط مميزة"]}
+for it_, pr_ in [("نت شهري", 40000), ("بلانك", 4500), ("راوتر صغير", 79000), ("راوتر كبير", 129000)]:
+    DEFAULT_PRICES[it_] = {"بدون": pr_, "10": None, "12": None, "15": None}
 try:
     BASE = os.path.dirname(os.path.abspath(__file__))
 except NameError:
@@ -231,7 +235,7 @@ def load_settings():
             s[r["key"]] = r["value"]
     else:
         s.update(_local_load()["settings"])
-    saved_p = s.pop("prices_v2", None)
+    saved_p = s.pop("prices_v3", None)
     s["prices"] = saved_p if isinstance(saved_p, dict) else {k: dict(v) for k, v in DEFAULT_PRICES.items()}
     for it in ITEMS:
         if it not in s["prices"]:
@@ -1516,7 +1520,7 @@ with tab_accounts:
             for _, r_ in pr_ed.iterrows():
                 newp[str(r_["الصنف"])] = {c_: (None if pd.isna(r_[c_]) else float(r_[c_])) for c_ in PRICE_TABBS}
             try:
-                save_setting("prices_v2", newp)
+                save_setting("prices_v3", newp)
                 st.success("انحفظت الأسعار")
                 st.rerun()
             except Exception as e:
