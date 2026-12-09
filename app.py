@@ -40,8 +40,11 @@ OPENING_DEFAULT = {"بلانك": 350, "خط انترنيت": 406, "خط ريد":
 DAYS_AR = ["الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد"]
 MONTHS_AR = ["كانون الثاني", "شباط", "آذار", "نيسان", "أيار", "حزيران", "تموز", "آب",
              "أيلول", "تشرين الأول", "تشرين الثاني", "كانون الأول"]
-# الأسعار والمبالغ ما تظهر على الوصل المطبوع (تبقى بالحسابات بس). غيّرها إلى True إذا تريدها تظهر
-SHOW_PRICES_ON_RECEIPT = False
+# True = السعر وإجمالي كل سطر يطلعون على الوصل | False = يختفون (يبقون بالحسابات بس)
+SHOW_PRICES_ON_RECEIPT = True
+# True = مجموع الوصل (الإجمالي، الضريبة، الخصم، المدفوع، الباقي، الدين) يطلع تحت الجدول | False = يطلع بس إجمالي الخطوط
+SHOW_TOTALS_ON_RECEIPT = True
+CUR_PRICES = {}          # جدول الأسعار الحالي (يتحدد بعد تحميل الإعدادات)
 IRAQ = timezone(timedelta(hours=3))
 KIND_LBL = {"in": "استلام", "ret": "مسترجع"}
 KIND_REV = {v: k for k, v in KIND_LBL.items()}
@@ -530,6 +533,8 @@ def parse_agents(raw):
 # =====================  تصميم الوصل  =====================
 def receipt_html(no, date_s, time_s, due_s, name, number, rep, rows,
                  prev_debt, discount, paid, printable, preview, autoprint=False, line_tax=0):
+    if CUR_PRICES:      # السعر ينحسب حياً من جدول الأسعار (إلا اللي تعدّل يدوياً بالحسابات)
+        rows = [dict(r, price=line_price(r, CUR_PRICES)) for r in rows]
     subtotal = sum(r["qty"] * r["price"] for r in rows)
     remaining = subtotal + line_tax - discount - paid
     total_debt = prev_debt + remaining
@@ -549,7 +554,7 @@ def receipt_html(no, date_s, time_s, due_s, name, number, rep, rows,
     thead = ("<tr><th>م</th><th>الصنف</th><th>الكمية</th><th>السعر</th><th>الإجمالي</th></tr>" if show
              else "<tr><th>م</th><th>الصنف</th><th>الكمية</th></tr>")
     bal_cell = ('<div style="grid-column:span 4"><div class="h">الرصيد الحالي</div>'
-                '<div class="v" style="font-size:15px">{debt}</div></div>') if show else ""
+                '<div class="v" style="font-size:15px">{debt}</div></div>') if (show and SHOW_TOTALS_ON_RECEIPT) else ""
 
     watermark = "<div class='wm'>معاينة</div>" if preview else ""
     script = ""
@@ -662,7 +667,7 @@ button{background:var(--navy);color:var(--gold2);border:0;border-radius:8px;padd
    <div><span>الدين الكلي</span><b>{debt}</b></div>
   </div>"""
     tot_simple = '<div class="tot"><div><span>إجمالي الخطوط</span><b>' + n0(total_qty) + '</b></div></div>'
-    totblock = tot_full if show else tot_simple
+    totblock = tot_full if (show and SHOW_TOTALS_ON_RECEIPT) else tot_simple
     full = (head + sheet + "<div class='copy2'><div class='cut'>✂ - - - - - - - - - - - - - - - - - - - - - -</div>"
             + sheet + "</div>{btn}{script}</body></html>")
     full = full.replace("{totblock}", totblock).replace("{balcell}", bal_cell).replace("{thead}", thead)
@@ -993,6 +998,7 @@ try:
     receipts = load_receipts()
     movements = load_movements()
     receipts = live_reps(receipts, agents)
+    CUR_PRICES = settings["prices"]
 except Exception as e:
     st.error("تعذر الاتصال بقاعدة البيانات: " + str(e))
     st.info("تأكد من SUPABASE_URL و SUPABASE_KEY بالـ Secrets، ومن تشغيل ملف supabase_setup.sql.")
