@@ -55,17 +55,7 @@ TABB_ALLOWED = {
 }
 ENTRY_LBL = {"pay": "دفعة مستلمة", "disc": "خصم", "open": "رصيد سابق"}
 ENTRY_REV = {v: k for k, v in ENTRY_LBL.items()}
-DEFAULT_PRICES = {
-    "ريد": {"بدون": 2000, "10": None, "12": None, "15": 7500},
-    "يوز": {"بدون": 2000, "10": None, "12": None, "15": 7500},
-    "نت فارغ": {"بدون": 3000, "10": 7500, "12": 9000, "15": None},
-    "نت شهري": {"بدون": 40000, "10": None, "12": None, "15": None},
-    "بلانك": {"بدون": 4500, "10": None, "12": None, "15": None},
-    "مميز": {"بدون": 0, "10": None, "12": None, "15": None},
-    "راوتر صغير": {"بدون": 79000, "10": None, "12": None, "15": None},
-    "راوتر كبير": {"بدون": 129000, "10": None, "12": None, "15": None},
-    "خطوط مميزة": {"بدون": 0, "10": None, "12": None, "15": None},
-}
+DEFAULT_PRICES = {it_: {"بدون": 2000, "10": 2000, "12": 2000, "15": 2000} for it_ in ITEMS}
 try:
     BASE = os.path.dirname(os.path.abspath(__file__))
 except NameError:
@@ -238,8 +228,8 @@ def load_settings():
             s[r["key"]] = r["value"]
     else:
         s.update(_local_load()["settings"])
-    if "prices" not in s or not isinstance(s["prices"], dict):
-        s["prices"] = {k: dict(v) for k, v in DEFAULT_PRICES.items()}
+    saved_p = s.pop("prices_v2", None)
+    s["prices"] = saved_p if isinstance(saved_p, dict) else {k: dict(v) for k, v in DEFAULT_PRICES.items()}
     for it in ITEMS:
         if it not in s["prices"]:
             s["prices"][it] = dict(DEFAULT_PRICES.get(it, {"بدون": 0}))
@@ -783,6 +773,17 @@ def tabb_problems(df):
     return out
 
 
+def line_price(row, prices):
+    # السعر ينحسب حياً من جدول الأسعار (صنف + تبب)، إلا إذا انغيّر يدوياً من تبويب الحسابات (manual)
+    if row.get("manual"):
+        return float(row.get("price") or 0)
+    return price_for(prices, row["item"], row.get("tabb") or "بدون")
+
+
+def receipt_total(r, prices):
+    return sum(float(x["qty"]) * line_price(x, prices) for x in r["rows"]) + float(r.get("line_tax") or 0)
+
+
 def tabb_label(tabb):
     if not tabb or tabb == "بدون":
         return ""
@@ -799,10 +800,9 @@ def rows_from_editor(df, prices, keep=None):
         item = str(r["الصنف"])
         tabb = str(r["التبب"]) if pd.notna(r["التبب"]) else "بدون"
         if keep and (item, tabb) in keep:
-            price = float(keep[(item, tabb)])
+            rows.append({"item": item, "tabb": tabb, "qty": q, "price": float(keep[(item, tabb)]), "manual": True})
         else:
-            price = price_for(prices, item, tabb)
-        rows.append({"item": item, "tabb": tabb, "qty": q, "price": price})
+            rows.append({"item": item, "tabb": tabb, "qty": q, "price": price_for(prices, item, tabb)})
     return rows
 
 
@@ -814,7 +814,7 @@ def acct_key(name, number):
     return (str(name).strip(), str(number).strip())
 
 
-def accounts_table(receipts, entries):
+def accounts_table(receipts, entries, prices):
     # كل مكتب (نفس الاسم + نفس الرقم) = حساب واحد. الوصل الملغي ما ينحسب
     acc = {}
 
@@ -825,7 +825,7 @@ def accounts_table(receipts, entries):
         if r.get("cancelled"):
             continue
         a = get(acct_key(r["name"], r["number"]))
-        a["sup"] += float(r["total"])
+        a["sup"] += receipt_total(r, prices)
         a["recv"] += float(r.get("paid") or 0)
         for row in r["rows"]:
             a["cnt"][row["item"]] = a["cnt"].get(row["item"], 0.0) + float(row["qty"])
@@ -872,7 +872,7 @@ def accounts_table(receipts, entries):
     return pd.concat([pd.DataFrame([tot]), df], ignore_index=True), num_cols
 
 
-def account_statement(receipts, entries, name, number):
+def account_statement(receipts, entries, name, number, prices):
     key = acct_key(name, number)
     ev = []
     for r in receipts:
@@ -882,7 +882,7 @@ def account_statement(receipts, entries, name, number):
         det = " ، ".join(
             x["item"] + ((" " + tabb_label(x.get("tabb"))) if tabb_label(x.get("tabb")) else "")
             + " × " + "{:,.0f}".format(x["qty"]) for x in r["rows"])
-        ev.append((d, n * 10, "وصل رقم " + str(n) + (": " + det if det else ""), float(r["total"]), 0.0))
+        ev.append((d, n * 10, "وصل رقم " + str(n) + (": " + det if det else ""), receipt_total(r, prices), 0.0))
         if r.get("paid"):
             ev.append((d, n * 10 + 1, "مدفوع بالوصل " + str(n), 0.0, float(r["paid"])))
         if r.get("discount"):
@@ -1450,7 +1450,7 @@ with tab_receipts:
                     e_tax = st.number_input("ضريبة خطوط", min_value=0, value=int(rec.get("line_tax", 0)), step=1000, key="e_tx" + k_)
                 if st.button("💾 حفظ التعديل", type="primary", key="e_save" + k_):
                     e_rows = rows_from_editor(e_items, settings["prices"],
-                                              keep={(x["item"], x.get("tabb", "بدون")): x["price"] for x in rec["rows"]})
+                                              keep={(x["item"], x.get("tabb", "بدون")): x["price"] for x in rec["rows"] if x.get("manual")})
                     e_probs = tabb_problems(e_items)
                     if not e_rows:
                         st.error("لازم يبقى صنف واحد على الأقل بكمية أكبر من 0.")
@@ -1510,7 +1510,7 @@ with tab_accounts:
             for _, r_ in pr_ed.iterrows():
                 newp[str(r_["الصنف"])] = {c_: (None if pd.isna(r_[c_]) else float(r_[c_])) for c_ in PRICE_TABBS}
             try:
-                save_setting("prices", newp)
+                save_setting("prices_v2", newp)
                 st.success("انحفظت الأسعار")
                 st.rerun()
             except Exception as e:
@@ -1526,7 +1526,7 @@ with tab_accounts:
 
     if entries is not None:
         today_a = now_iraq().date()
-        adf, acc_num = accounts_table(receipts, entries)
+        adf, acc_num = accounts_table(receipts, entries, settings["prices"])
         if adf.empty:
             st.info("ما كو حسابات بعد. تظهر المكاتب هنا بمجرد ما تحفظ وصل أو تسجل حركة.")
         else:
@@ -1668,8 +1668,8 @@ with tab_accounts:
                     for ix, row in enumerate(r_["rows"]):
                         lines.append({"no": r_["no"], "ix": ix, "الوصل": str(r_["no"]), "التاريخ": r_["date"],
                                       "الصنف": row["item"], "التبب": tabb_label(row.get("tabb")) or "بدون",
-                                      "الكمية": row["qty"], "السعر": row["price"],
-                                      "الإجمالي": row["qty"] * row["price"]})
+                                      "الكمية": row["qty"], "السعر": line_price(row, settings["prices"]),
+                                      "الإجمالي": row["qty"] * line_price(row, settings["prices"])})
                 if not lines:
                     st.info("ما كو أسطر لهذا المكتب.")
                 else:
@@ -1697,12 +1697,13 @@ with tab_accounts:
                                 nrows = [dict(x) for x in r0["rows"]]
                                 for ix_, pv_ in chg_:
                                     nrows[ix_]["price"] = pv_
+                                    nrows[ix_]["manual"] = True
                                 tax_ = float(r0.get("line_tax") or 0)
                                 update_receipt(no_, {
                                     "date": str(r0["date"]), "due": str(r0["due"]), "name": r0["name"],
                                     "number": r0["number"], "rep": r0["rep"], "rows": nrows,
                                     "prev_debt": r0["prev_debt"], "discount": r0["discount"], "paid": r0["paid"],
-                                    "line_tax": tax_, "total": sum(x["qty"] * x["price"] for x in nrows) + tax_},
+                                    "line_tax": tax_, "total": sum(x["qty"] * line_price(x, settings["prices"]) for x in nrows) + tax_},
                                     old_tax=tax_)
                             st.session_state["pr_v"] = int(pr_ver) + 1
                             st.rerun()
@@ -1716,7 +1717,7 @@ with tab_accounts:
                 st.info("ما كو حسابات.")
             else:
                 ki = st.selectbox("المكتب", range(len(ks)), format_func=lambda i: ks[i][0] + " - " + str(ks[i][1]), key="st_acc")
-                sdf = account_statement(receipts, entries, ks[ki][0], ks[ki][1])
+                sdf = account_statement(receipts, entries, ks[ki][0], ks[ki][1], settings["prices"])
                 st.dataframe(sdf, use_container_width=True, hide_index=True,
                              column_config={c_: st.column_config.NumberColumn(c_, format="%d") for c_ in ["مدين", "دائن", "الرصيد"]})
                 sxb = BytesIO()
