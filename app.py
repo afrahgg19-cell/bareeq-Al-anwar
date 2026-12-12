@@ -567,8 +567,15 @@ def receipt_html(no, date_s, time_s, due_s, name, number, rep, rows,
         btn = ("<div class='noprint'>"
                "<button onclick='pr(1)'>🖨️ طباعة وصل واحد</button> "
                "<button onclick='pr(2)'>🖨️ طباعة نسختين على ورقة A4</button></div>")
-        script = ("<script>function pr(n){document.body.classList.toggle('dbl',n==2);window.print();}"
-                  "window.onafterprint=function(){document.body.classList.remove('dbl')};"
+        script = ("<script>"
+                  "function fit(){var d=document.body.classList.contains('dbl');var av=d?500:1040;"
+                  "document.querySelectorAll('.sheet').forEach(function(sh){var w=sh.parentNode;"
+                  "sh.style.transform='';w.style.height='';var h=sh.offsetHeight;if(!h)return;var k=Math.min(1,av/h);"
+                  "if(k<1){sh.style.transformOrigin='top center';sh.style.transform='scale('+k+')';w.style.height=(h*k)+'px';}});}"
+                  "function unfit(){document.querySelectorAll('.sheet').forEach(function(sh){sh.style.transform='';sh.parentNode.style.height='';});}"
+                  "function pr(n){document.body.classList.toggle('dbl',n==2);fit();window.print();}"
+                  "window.onbeforeprint=fit;"
+                  "window.onafterprint=function(){unfit();document.body.classList.remove('dbl')};"
                   + ("window.onload=function(){setTimeout(function(){pr(2)},700)};" if autoprint else "")
                   + "</script>")
 
@@ -616,6 +623,7 @@ td.item{text-align:right;font-weight:600}
 .sigs div{flex:1;text-align:center;font-size:10px}
 .sigs hr{border:0;border-top:1px dashed #777;margin:26px 2px 3px}
 .foot{text-align:center;margin-top:4px;color:var(--gold);font-size:10px;letter-spacing:3px}
+.sw{overflow:hidden}
 .copy2{display:none}
 body.dbl .copy2{display:block}
 .cut{text-align:center;color:#888;font-size:10px;letter-spacing:2px;margin:6px 0 2px}
@@ -672,8 +680,9 @@ button{background:var(--navy);color:var(--gold2);border:0;border-radius:8px;padd
   </div>"""
     tot_simple = '<div class="tot"><div><span>إجمالي الخطوط</span><b>' + n0(total_qty) + '</b></div></div>'
     totblock = tot_full if (show and SHOW_TOTALS_ON_RECEIPT) else tot_simple
-    full = (head + sheet + "<div class='copy2'><div class='cut'>✂ - - - - - - - - - - - - - - - - - - - - - -</div>"
-            + sheet + "</div>{btn}{script}</body></html>")
+    full = (head + "<div class='sw'>" + sheet + "</div>"
+            + "<div class='copy2'><div class='cut'>✂ - - - - - - - - - - - - - - - - - - - - - -</div>"
+            + "<div class='sw'>" + sheet + "</div></div>{btn}{script}</body></html>")
     full = full.replace("{totblock}", totblock).replace("{balcell}", bal_cell).replace("{thead}", thead)
     return full.replace("{wm}", watermark).replace("{name}", _html.escape(name)).replace(
         "{number}", _html.escape(number)).replace("{rep}", _html.escape(rep)).replace(
