@@ -991,8 +991,25 @@ def stock_table_html(head1, head2, rows):
     for r in rows:
         h += "<tr>" + td(r[0], "#e6e6e6") + td(r[1], "#e6d9b6", True) + td(r[2], "#e6d9b6") \
              + td(r[3], "#e6d9b6", True) + td(r[4], "#e6d9b6", True) + td(r[5], "#e6e6e6") + "</tr>"
+    h += "<tr>" + td("مجموع الاستلامات", "#9a8a56") + td(float(sum(r[1] for r in rows)), "#d9c98f", True) \
+         + "<td colspan='4' style='background:#e6e6e6;border:1px solid #888'></td></tr>"
     h += "</table></div>"
     return h
+
+
+def received_totals(settings, movements, start, end):
+    # مجموع الاستلامات: للفترة، ومن الرصيد الافتتاحي لحد نهاية الفترة
+    base = settings["base_date"]
+    per = {i: 0.0 for i in STOCK_ITEMS}
+    allt = {i: 0.0 for i in STOCK_ITEMS}
+    for m in movements:
+        q_, it, d = m.get("qty"), m["item"], m["date"]
+        if q_ is None or it not in per or m["kind"] != "in" or d < base or d > end:
+            continue
+        allt[it] += q_
+        if d >= start:
+            per[it] += q_
+    return [[i, per[i], allt[i]] for i in STOCK_ITEMS]
 
 
 
@@ -1228,6 +1245,13 @@ with tab_store:
     st.download_button("⬇️ تحميل الجرد (إكسل)", data=xbuf.getvalue(),
                        file_name="جرد_المخزن_" + str(end_d) + ".xlsx",
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    rt = received_totals(settings, movements, str(start_d), str(end_d))
+    with st.expander("📥 مجموع الاستلامات (محسوب تلقائياً)", expanded=True):
+        rdf = pd.DataFrame(rt, columns=["الصنف", "استلامات هذي الفترة", "إجمالي الاستلامات من الرصيد الافتتاحي"])
+        rdf.loc[len(rdf)] = ["المجموع", rdf.iloc[:, 1].sum(), rdf.iloc[:, 2].sum()]
+        for c_ in rdf.columns[1:]:
+            rdf[c_] = rdf[c_].map(lambda v_: int(v_))
+        st.dataframe(rdf, hide_index=True, use_container_width=True)
     st.caption("المتبقي = المخزن (العابر) + الاستلام + المسترجع − التجهيز. التجهيز ينخصم تلقائياً من الوصولات.")
 
     # ---- استلام أوردر ----
